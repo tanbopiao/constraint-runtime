@@ -7,7 +7,7 @@
 > 元极恒一
 > 纯 Python 标准库实现，零第三方依赖，单文件即用。
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 
 ## 为什么需要它
 
@@ -236,7 +236,7 @@ verdict = engine.evaluate({
 
 ## License
 
-[Apache License 2.0](LICENSE)
+Dual-licensed: AGPL-3.0 (default) or a commercial license for closed-source use — see [DUAL-LICENSE.md](DUAL-LICENSE.md).
 
 ---
 
