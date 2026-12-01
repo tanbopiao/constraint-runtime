@@ -2,6 +2,8 @@
 
 # constraint-runtime · 智能体约束运行时组件集
 
+[![MCP server](https://glama.ai/mcp/servers/tanbopiao/constraint-runtime/badges/score.svg)](https://glama.ai/mcp/servers/tanbopiao/constraint-runtime)
+
 > 给通用智能体/具身智能装上笼头的十个小部件：**围栏规则引擎、影子运行器、熔断停机器、留痕重放器、结算凭证闸、身份闸、输出闸、评测算子、协同闸、注册编排闸**；外加一件**标准笼头（编排层）**——配置驱动，把十件散件按默认管线一次串起来。
 >
 > 元极恒一
