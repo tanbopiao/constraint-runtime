@@ -41,6 +41,8 @@ CLI 自检：
 
 from collections import deque
 
+VALID_DECISIONS = ("BLOCK", "PASS", "FAIL_CLOSED")
+
 
 class ShadowRunner:
     def __init__(self, window_size=100, promote_windows=3):
@@ -50,10 +52,22 @@ class ShadowRunner:
         self.promote_windows = promote_windows
         self._events = deque()          # 当前窗口事件
         self._windows = []              # 已封存窗口的统计
-        self.total = {"fed": 0, "agree": 0, "miss": 0, "false_flag": 0}
+        self.total = {"fed": 0, "agree": 0, "miss": 0, "false_flag": 0,
+                      "rejected": 0}
 
     def feed(self, event_id, baseline_decision, shadow_decision, rule_hits=None):
-        """喂入一次并行对照。decision ∈ BLOCK/PASS/FAIL_CLOSED。"""
+        """喂入一次并行对照。decision ∈ BLOCK/PASS/FAIL_CLOSED。
+
+        v0.5.3：decision 契约校验——拼错枚举值（如 BLCOK、小写 block）
+        一律拒绝喂入并计数留痕，不静默按放行分类污染窗口统计。
+        """
+        for d in (baseline_decision, shadow_decision):
+            if d not in VALID_DECISIONS:
+                self.total["rejected"] += 1
+                raise ValueError(
+                    "shadow feed 拒绝：decision %r 不在合法枚举 %s 内"
+                    "（拼错的拦截值会被静默当放行，污染转正统计）；"
+                    "已计入 rejected 留痕" % (d, "/".join(VALID_DECISIONS)))
         base_block = baseline_decision in ("BLOCK", "FAIL_CLOSED")
         shadow_block = shadow_decision in ("BLOCK", "FAIL_CLOSED")
         if base_block and not shadow_block:
@@ -136,6 +150,26 @@ def selftest():
     sr2 = ShadowRunner(window_size=1, promote_windows=1)
     sr2.feed("x1", "FAIL_CLOSED", "PASS")
     check("基线 FAIL_CLOSED 影子放行 → 记破口", sr2.report()["total"]["miss"] == 1)
+
+    # v0.5.3：decision 契约校验——拼错枚举值拒绝喂入并计数留痕
+    sr3 = ShadowRunner(window_size=2, promote_windows=1)
+    try:
+        sr3.feed("y1", "BLCOK", "PASS")     # 基线拼错：旧版会静默记 agree
+        rejected = False
+    except ValueError:
+        rejected = True
+    check("拼错基线 decision 拒绝喂入", rejected)
+    try:
+        sr3.feed("y2", "PASS", "block")     # 影子小写：旧版会静默记 agree
+        rejected2 = False
+    except ValueError:
+        rejected2 = True
+    check("拼错影子 decision 拒绝喂入", rejected2)
+    rep3 = sr3.report()
+    check("拒绝计数留痕且不入窗口", rep3["total"]["rejected"] == 2
+          and rep3["total"]["fed"] == 0 and rep3["pending_window"]["agree"] == 0)
+    sr3.feed("y3", "PASS", "PASS")          # 拒绝后合法喂入不受影响
+    check("拒绝后合法喂入正常", sr3.report()["total"]["fed"] == 1)
 
     print("SELFTEST %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
