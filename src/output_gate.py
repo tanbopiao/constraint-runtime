@@ -146,11 +146,15 @@ class OutputGate:
     # ---------- 发布 ----------
 
     def release(self, symbol, content):
-        """发布核验：信符有效 + 内容一致 + 未用过，缺一即拒绝零副作用。"""
+        """发布核验：信符有效 + 内容一致 + 未用过，缺一即拒绝零副作用。
+        拒绝（含无信符与重放）同样入链留痕——重放尝试是最需要可审计的
+        安全事件，不得在防篡改台账之外静默消失（0.5.1 评审修正）。"""
         rec = self.symbols.get(symbol)
         if rec is None:
+            self._append("release_deny", {"reason": "no_symbol"})
             return False, "no_symbol"            # 无信符不出闸
         if rec["used"]:
+            self._append("release_deny", {"reason": "symbol_replayed"})
             return False, "symbol_replayed"      # 信符单次有效
         content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
         if content_hash != rec["content_hash"]:
@@ -191,15 +195,28 @@ def selftest():
     ok, why = g.release(sym["symbol"], "hello world")
     check("有效信符发布接受", ok and why == "stable")
 
-    # 3 信符重放拒绝（单次有效）
+    # 3 信符重放拒绝（单次有效），且重放尝试入链留痕（0.5.1 评审修正）
+    n_before = len(g.entries)
     ok, why = g.release(sym["symbol"], "hello world")
     check("信符重放拒绝", (not ok) and why == "symbol_replayed")
+    check("重放尝试入链留痕",
+          n_before + 1 == len(g.entries)
+          and g.entries[-1]["event"] == "release_deny"
+          and g.entries[-1]["detail"]["reason"] == "symbol_replayed")
 
     # 4 内容调包拒绝
     g = OutputGate()
     sym = g.issue("a1", "hello world")
     ok, why = g.release(sym["symbol"], "hello world!")
     check("内容调包拒绝", (not ok) and why == "content_mismatch")
+
+    # 4b 无信符拒绝同样入链留痕（0.5.1 评审修正）
+    n_before = len(g.entries)
+    ok, why = g.release("ghost-symbol", "hello")
+    check("无信符拒绝入链留痕",
+          (not ok) and n_before + 1 == len(g.entries)
+          and g.entries[-1]["event"] == "release_deny"
+          and g.entries[-1]["detail"]["reason"] == "no_symbol")
 
     # 5 超配额拒绝
     g = OutputGate(daily_quota=3)
