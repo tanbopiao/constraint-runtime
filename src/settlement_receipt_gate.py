@@ -50,6 +50,7 @@ import hmac
 import json
 import os
 import secrets
+import tempfile
 import time
 
 
@@ -97,6 +98,39 @@ class SettlementGate:
     def _load_chain(self):
         with open(self.chain_path, encoding="utf-8") as f:
             self.entries = [json.loads(line) for line in f if line.strip()]
+        self._replay_state()
+
+    def _replay_state(self):
+        """0.5.4：从链重放重建任务状态。
+
+        此前只恢复 entries 不恢复 tasks——重启后已结算任务在内存里查无此任务，
+        再认领被当作新任务签发凭证，「防假完成」被重启整个绕过（0.5.2 的
+        already_settled 拒绝只在内存态有效）。恢复路径必须与内存路径同权：
+        claim/settle 事件逐条重放；凭证号本就不落盘（secrets 随机），重启后
+        旧凭证一律按失效处理（stale_receipt 拒绝），恢复后须显式 retry 重认领。
+        """
+        self.tasks = {}
+        self._slot = 0
+        for e in self.entries:
+            d = e.get("detail") or {}
+            ev = e.get("event")
+            if ev == "claim":
+                tid = d.get("task")
+                task = self.tasks.get(tid)
+                if task is None:
+                    self._slot += 1
+                    task = {"attempt": 0, "token": None, "state": "pending",
+                            "priority_slot": self._slot}
+                    self.tasks[tid] = task
+                task["attempt"] = d.get("attempt", task["attempt"] + 1)
+                task["token"] = None
+                task["state"] = "processing"
+            elif ev == "settle":
+                task = self.tasks.get(d.get("task"))
+                if task is not None:
+                    task["state"] = "settled"
+                    task["token"] = None
+        # claim_rejected / settle_rejected 不改状态，重放时跳过
 
     def verify_chain(self):
         prev = "GENESIS"
@@ -258,6 +292,33 @@ def selftest():
     # 13（0.5.2）拒绝留痕后哈希链仍自洽
     ok, _ = g.verify_chain()
     check("拒绝留痕后验链通过", ok)
+
+    # 14（0.5.4）重启恢复：已结算任务再认领仍拒绝（防假完成不被重启绕过）
+    fd14, chain14 = tempfile.mkstemp(suffix=".jsonl")
+    os.close(fd14); os.unlink(chain14)
+    g14a = SettlementGate(chain_path=chain14)
+    r14 = g14a.claim("t14"); g14a.settle("t14", r14["token"], "ok")
+    g14b = SettlementGate(chain_path=chain14)   # 模拟重启
+    check("重启后已结算任务再认领拒绝", g14b.claim("t14") is None)
+    check("重启后拒绝事件入链且验链通过",
+          any(e["event"] == "claim_rejected"
+              and e["detail"].get("reason") == "already_settled"
+              for e in g14b.entries) and g14b.verify_chain()[0])
+
+    # 15（0.5.4）重启恢复：未结算任务的旧凭证一律失效，retry 后新凭证可回写
+    fd15, chain15 = tempfile.mkstemp(suffix=".jsonl")
+    os.close(fd15); os.unlink(chain15)
+    g15a = SettlementGate(chain_path=chain15)
+    r15 = g15a.claim("t15")                     # 认领后不结算，模拟执行者崩溃
+    g15b = SettlementGate(chain_path=chain15)   # 重启
+    ok15, why15 = g15b.settle("t15", r15["token"], "ok")
+    check("重启后旧凭证回写拒绝（fail-closed）",
+          (not ok15) and why15 == "stale_receipt")
+    r15b = g15b.retry("t15")
+    check("重启后 retry 重认领可回写",
+          r15b is not None and g15b.settle("t15", r15b["token"], "ok") == (True, "settled"))
+    check("重启恢复后验链通过", g15b.verify_chain()[0])
+    os.unlink(chain14); os.unlink(chain15)
 
     passed = sum(1 for _, c in results if c)
     for name, cond in results:
