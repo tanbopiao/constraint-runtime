@@ -5,3 +5,5 @@ __pycache__/
 src/constraint_runtime.egg-info/
 *.egg-info/
 dist/
+.venv-build/
+build/

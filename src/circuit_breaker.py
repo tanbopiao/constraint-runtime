@@ -60,6 +60,7 @@ class CircuitBreaker:
         self._window = []            # 最近 window_size 次结果（True=成功）
         self._opened_at = None
         self._half_open_probe_used = False
+        self._half_open_at = None     # 探针发出时刻（探针超时复位用）
         self._trip_reason = None
         self._trip_count = 0
 
@@ -75,8 +76,15 @@ class CircuitBreaker:
                     return False
             if self.state == "HALF_OPEN":
                 if self._half_open_probe_used:
-                    return False    # 探针名额已用，其余拒绝
+                    # 探针发出后一个冷却期仍无回音（调用方挂死/崩溃）：
+                    # 复位回 OPEN 重新冷却，防永久停在 HALF_OPEN 停机。
+                    if self._clock() - self._half_open_at >= self.cooldown_seconds:
+                        self.state = "OPEN"
+                        self._opened_at = self._clock()
+                        self._trip_reason = "探针超时无回音，复位重新冷却"
+                    return False
                 self._half_open_probe_used = True
+                self._half_open_at = self._clock()
                 return True
             return True             # CLOSED
         except Exception:
@@ -171,6 +179,24 @@ def selftest():
     cb3 = CircuitBreaker(clock=clock)
     cb3.trip("人工发现异常")
     check("显式 trip → OPEN", cb3.state == "OPEN" and not cb3.allow())
+
+    # 探针超时复位回归：探针发出后调用方挂死/崩溃（既不 success 也不
+    # failure），修复前熔断器永久停在 HALF_OPEN，allow() 永久拒绝且无
+    # 任何恢复路径——单次探针超时即永久停机。
+    cb4 = CircuitBreaker(max_consecutive_failures=2, cooldown_seconds=60,
+                         clock=clock)
+    cb4.record_failure("a"); cb4.record_failure("b")
+    check("cb4 达阈值 → OPEN", cb4.state == "OPEN")
+    now[0] += 61
+    check("cb4 冷却期满放行探针", cb4.allow() and cb4.state == "HALF_OPEN")
+    check("cb4 探针窗口内其余拒绝", not cb4.allow())
+    now[0] += 61                       # 探针发出后一个冷却期无回音
+    check("cb4 探针超时其余仍拒绝", not cb4.allow())
+    check("cb4 超时后复位回 OPEN", cb4.state == "OPEN")
+    now[0] += 61                       # 复位后重新冷却期满
+    check("cb4 重新冷却后新探针放行", cb4.allow() and cb4.state == "HALF_OPEN")
+    cb4.record_success()
+    check("cb4 新探针成功 → CLOSED", cb4.state == "CLOSED" and cb4.allow())
 
     print("SELFTEST %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1

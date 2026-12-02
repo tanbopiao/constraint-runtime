@@ -70,6 +70,18 @@ def _parse_version(v):
         return None
 
 
+def _equiv_version(v):
+    """版本等价键：解析后去掉尾随零段——"1.0"、"1.0.0"、"1.0.0.0"
+    语义等价；前导零段经 _parse_version 归一后同样落入本键。
+    用于堵「语义等价版本串并存绕过查重」：同一语义版本只允许一种写法。"""
+    parsed = _parse_version(v)
+    if parsed is None:
+        return None
+    while len(parsed) > 1 and parsed[-1] == 0:
+        parsed = parsed[:-1]
+    return parsed
+
+
 class RegistryGate:
     """注册编排闸：查重先行、版本只进不退、双落位可对账。"""
 
@@ -130,7 +142,12 @@ class RegistryGate:
                 return False, "duplicate_registration"    # 查重先行
             return False, "version_hash_conflict"
         new_v = _parse_version(version)
+        new_equiv = _equiv_version(version)
         for existing in comp["versions"]:
+            # 语义等价但写法不同：拒绝（防绕过查重先行——修复前
+            # "01.0.0"/"1.0.0.0" 可与 "1.0.0" 并存且各带不同内容哈希）
+            if new_equiv == _equiv_version(existing) and existing != version:
+                return False, "version_equivalent_conflict"
             if new_v < _parse_version(existing):
                 return False, "version_downgrade_rejected"
         comp["versions"][version] = content_hash
@@ -262,6 +279,41 @@ def selftest():
     reg.entries[2]["detail"]["tampered"] = True
     ok, info = reg.verify()
     check("tamper_detected", not ok and "chain" in info)
+
+    # 11. 语义等价版本串并存拒绝（规范化缺失回归）：
+    #     "1.0.0" 已登记时，"01.0.0"（前导零）与 "1.0.0.0"（尾零段）
+    #     语义等价、字符串不同——修复前可带着不同内容哈希登记成功，
+    #     绕过查重先行，同一语义版本在真值记录中并存两个内容哈希。
+    reg2 = RegistryGate()
+    ok, _ = reg2.register("svc", "1.0.0", "hash-good")
+    check("equiv_setup_ok", ok)
+    ok, why = reg2.register("svc", "01.0.0", "hash-evil")
+    check("equiv_leading_zero_rejected",
+          not ok and why == "version_equivalent_conflict")
+    ok, why = reg2.register("svc", "1.0.0.0", "hash-evil2")
+    check("equiv_trailing_zero_rejected",
+          not ok and why == "version_equivalent_conflict")
+    ok, why = reg2.register("svc", "1.0", "hash-evil3")
+    check("equiv_short_form_rejected",
+          not ok and why == "version_equivalent_conflict")
+
+    # 12. 等价拒绝后真值不被污染：唯一版本、latest 指向原登记
+    check("equiv_no_pollution",
+          len(reg2.components["svc"]["versions"]) == 1
+          and reg2.latest("svc")["version"] == "1.0.0"
+          and reg2.latest("svc")["content_hash"] == "hash-good")
+    ok, info = reg2.verify()
+    check("equiv_verify_ok", ok and info["ledger_consistent"])
+
+    # 13. 真正不同的语义版本不受影响：1.0.1 可正常升版，1.0.0.1 亦为更高版
+    ok, _ = reg2.register("svc", "1.0.1", "hash-good2")
+    check("equiv_real_upgrade_ok", ok)
+    ok, _ = reg2.register("svc2", "1.0.0.1", "hash-x")
+    check("equiv_four_segment_higher_ok", ok)
+    # "1.0.0.0" 相对 "1.0.0.1" 语义更低，走降级拒绝（而非等价冲突）
+    ok, why = reg2.register("svc2", "1.0.0.0", "hash-y")
+    check("equiv_four_segment_zero_rejected",
+          not ok and why == "version_downgrade_rejected")
 
     # 汇总
     passed = sum(1 for _, c in results if c)
