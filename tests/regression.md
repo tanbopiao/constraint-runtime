@@ -17,6 +17,8 @@
 | 2026-11-28 | 时序侧信道：握手证明与结算凭证用非常数时间比较（改 hmac.compare_digest） | src/identity_gate.py、src/settlement_receipt_gate.py selftest | 常数时间比较加固（含非字符串前置检查） |
 | 2026-11-28 | 每日配额全内存态，重启清零（从台账重建当日计数，输出段配 chain_path 即持久） | src/output_gate.py selftest 第 11 组、src/runtime_harness.py selftest 第 14 组 | 重启后配额延续／重启后超配额仍拒绝 |
 | 2026-11-28 | regex 算子事件期反复编译且模式不校验（改装配期预编译，非法模式装配即拒） | src/fence_rule_engine.py selftest | 正则装配预编译／命中不命中判定／非法正则装配即拒 |
+| 2026-12-02 | 输出闸：无信符/信符重放两条拒绝路径不入哈希链（改全部拒绝路径入链，0.5.1） | src/output_gate.py selftest | 重放入链／无信符入链 |
+| 2026-12-02 | 结算凭证闸：settle 三条拒绝路径（未知任务/非执行中/过期凭证）与已结算再认领静默返回不入链（改全部拒绝路径入链，0.5.2） | src/settlement_receipt_gate.py selftest 第 10–13 组 | 过期凭证拒绝入链／未知任务拒绝入链／已结算再认领拒绝入链／拒绝留痕后验链通过 |
 
 ## 约定
 

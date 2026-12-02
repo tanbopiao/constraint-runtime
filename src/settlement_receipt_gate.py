@@ -118,7 +118,10 @@ class SettlementGate:
                     "priority_slot": self._slot}
             self.tasks[task_id] = task
         if task["state"] == "settled":
-            return None  # 已结算的任务不再签发
+            # 0.5.2：已结算任务再认领属可疑重执行企图，拒绝且入链留痕
+            self._append("claim_rejected",
+                         {"task": task_id, "reason": "already_settled"})
+            return None
         task["attempt"] += 1
         task["token"] = secrets.token_hex(16)
         task["state"] = "processing"   # 与上一行同操作内完成，原子边界
@@ -127,14 +130,24 @@ class SettlementGate:
                 "token": task["token"]}
 
     def settle(self, task_id, token, outcome):
-        """回写即核验：核验与状态变更同一操作，不匹配零副作用。"""
+        """回写即核验：核验与状态变更同一操作，不匹配零副作用。
+
+        0.5.2：拒绝路径（未知任务/非执行中/过期凭证）同步入哈希链——
+        过期凭证回写正是最需事后可复算的安全事件，拒绝留痕不属副作用。
+        """
         task = self.tasks.get(task_id)
         if task is None:
+            self._append("settle_rejected",
+                         {"task": task_id, "reason": "unknown_task"})
             return False, "unknown_task"
         if task["state"] != "processing":
+            self._append("settle_rejected",
+                         {"task": task_id, "reason": "not_processing"})
             return False, "not_processing"
         if token is None or not isinstance(token, str) or \
                 not hmac.compare_digest(token, task["token"] or ""):
+            self._append("settle_rejected",
+                         {"task": task_id, "reason": "stale_receipt"})
             return False, "stale_receipt"   # 过期/伪造凭证：拒绝，状态不动（0.4.1 改常数时间比较）
         task["state"] = "settled"           # 核验通过后同一操作内变更
         task["token"] = None
@@ -217,6 +230,34 @@ def selftest():
     g = SettlementGate()
     r = g.claim("t6"); g.settle("t6", r["token"], "ok")
     check("已结算不再签发", g.claim("t6") is None)
+
+    # 10（0.5.2）过期凭证拒绝事件入链
+    g = SettlementGate()
+    r1 = g.claim("t7"); g.retry("t7")
+    g.settle("t7", r1["token"], "ok")     # 过期凭证回写被拒
+    kinds = [e["event"] for e in g.entries]
+    check("过期凭证拒绝入链", "settle_rejected" in kinds and
+          any(e["detail"].get("reason") == "stale_receipt"
+              for e in g.entries if e["event"] == "settle_rejected"))
+
+    # 11（0.5.2）未知任务拒绝入链
+    g = SettlementGate()
+    g.settle("ghost", "x", "ok")
+    check("未知任务拒绝入链",
+          any(e["event"] == "settle_rejected" and
+              e["detail"].get("reason") == "unknown_task" for e in g.entries))
+
+    # 12（0.5.2）已结算任务再认领拒绝入链
+    g = SettlementGate()
+    r = g.claim("t8"); g.settle("t8", r["token"], "ok")
+    g.claim("t8")                          # 可疑重执行企图
+    check("已结算再认领拒绝入链",
+          any(e["event"] == "claim_rejected" and
+              e["detail"].get("reason") == "already_settled" for e in g.entries))
+
+    # 13（0.5.2）拒绝留痕后哈希链仍自洽
+    ok, _ = g.verify_chain()
+    check("拒绝留痕后验链通过", ok)
 
     passed = sum(1 for _, c in results if c)
     for name, cond in results:
