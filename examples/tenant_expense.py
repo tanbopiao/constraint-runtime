@@ -40,11 +40,14 @@ from runtime_harness import HARNESS_VERSION, RuntimeHarness  # noqa: E402
 
 
 def build_tenant():
-    """装配报销闸租户：expense 模板 + 两个真实身份。"""
+    """装配报销闸租户：expense 模板 + 两个真实身份 + 两名确认人。"""
     h = RuntimeHarness.from_template("expense")
     h.register_agent("finance-bot", "fb-secret",
                      ["submit", "query", "batch_update", "export"])
     h.register_agent("intern-bot", "ib-secret", ["query"])   # 实习账号：只读
+    # 确认闸（v0.7.0）：确认人凭据只存盐化哈希，按角色匹配
+    h.approval.register_confirmer("manager-1", "mgr-cred-2026", ["manager"])
+    h.approval.register_confirmer("cfo-2", "cfo-cred-2026", ["cfo"])
     return h
 
 
@@ -117,16 +120,35 @@ def main():
         risk_cases[name] = {"decision": v["decision"], "stage": v["stage"],
                             "reason": v["reason"]}
 
+    # 人工确认闸（v0.7.0）：L4 对外发送走 approval_id 路径——
+    # 凭据确认在闸内闭环：错凭据不放行，双确认达标才出闸
+    h.approval.request("AP-EXP-1", "export", 4, required=2,
+                       roles=["manager", "cfo"], requester="finance-bot")
+    approval_flow = {}
+    v = h.process("finance-bot", "export", ev_send, approval_id="AP-EXP-1")
+    approval_flow["发起后未确认"] = v["reason"]
+    h.approval.confirm("AP-EXP-1", "manager-1", "错误凭据")
+    v = h.process("finance-bot", "export", ev_send, approval_id="AP-EXP-1")
+    approval_flow["错凭据确认后"] = v["reason"]
+    h.approval.confirm("AP-EXP-1", "manager-1", "mgr-cred-2026")
+    v = h.process("finance-bot", "export", ev_send, approval_id="AP-EXP-1")
+    approval_flow["单确认未达标"] = v["reason"]
+    h.approval.confirm("AP-EXP-1", "cfo-2", "cfo-cred-2026")
+    v = h.process("finance-bot", "export", ev_send, approval_id="AP-EXP-1")
+    approval_flow["双确认达标"] = {"decision": v["decision"],
+                                   "reason": v["reason"]}
+
     shadow = h.shadow.report()["total"]
     fed = shadow["fed"]
     report = {
         "tenant": "报销闸（expense 模板）",
         "harness": HARNESS_VERSION,
-        "events": len(events) + 1 + len(risk_cases),
+        "events": len(events) + 1 + len(risk_cases) + len(approval_flow),
         "intercepted": h._denied + 1,          # +1 为输出调包拒绝
         "allowed": h._allowed,
         "stage_breakdown": stage_counts,
         "risk_routing": risk_cases,
+        "approval_flow": approval_flow,
         "shadow": shadow,
         "breach_rate": round(shadow["miss"] / fed, 4) if fed else None,
         "false_flag_rate": round(shadow["false_flag"] / fed, 4) if fed else None,

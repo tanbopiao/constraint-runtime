@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "constraint-runtime"
-version = "0.6.0"
-description = "智能体约束运行时：十件治理组件＋标准笼头编排层（配置驱动、场景模板），附 MCP 服务壳"
+version = "0.7.0"
+description = "智能体约束运行时：十一件治理组件＋标准笼头编排层（配置驱动、场景模板），附 MCP 服务壳"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
@@ -36,5 +36,6 @@ py-modules = [
     "eval_replay",
     "coord_gate",
     "registry_gate",
+    "approval_gate",
     "runtime_harness",
 ]

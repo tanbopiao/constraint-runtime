@@ -113,6 +113,27 @@ class CircuitBreaker:
         """外部显式熔断（如人工发现异常、上游告警联动）。"""
         self._trip(reason)
 
+    def recovery_ready(self):
+        """只读查询：熔断解除条件是否满足（不改变任何状态）。
+        v0.7.0（AIIA 预对标缺口 #3）：供接管恢复状态机做恢复前自检——
+        CLOSED 恒满足；OPEN 冷却期满即满足；HALF_OPEN 探针可用即满足。
+        内部异常按未就绪处理（fail-closed）。"""
+        try:
+            if self.state == "CLOSED":
+                return True, {"state": "CLOSED"}
+            if self.state == "OPEN":
+                ready = self._clock() - self._opened_at >= self.cooldown_seconds
+                return ready, {"state": "OPEN", "cooldown_elapsed": ready}
+            if self.state == "HALF_OPEN":
+                ready = (not self._half_open_probe_used
+                         or self._clock() - self._half_open_at
+                         >= self.cooldown_seconds)
+                return ready, {"state": "HALF_OPEN",
+                               "probe_available": ready}
+            return False, {"state": self.state}
+        except Exception:
+            return False, {"error": "recovery_check_failed"}
+
     # ---- 内部 ----
     def _push(self, success):
         self._window.append(success)
@@ -197,6 +218,29 @@ def selftest():
     check("cb4 重新冷却后新探针放行", cb4.allow() and cb4.state == "HALF_OPEN")
     cb4.record_success()
     check("cb4 新探针成功 → CLOSED", cb4.state == "CLOSED" and cb4.allow())
+
+    # v0.7.0：recovery_ready 只读查询（接管恢复状态机的恢复前自检用）
+    cb5 = CircuitBreaker(max_consecutive_failures=2, cooldown_seconds=60,
+                         clock=clock)
+    ok_r, info_r = cb5.recovery_ready()
+    check("CLOSED 恒就绪", ok_r and info_r["state"] == "CLOSED")
+    cb5.record_failure("a"); cb5.record_failure("b")
+    ok_r, info_r = cb5.recovery_ready()
+    check("OPEN 冷却未满 → 未就绪（只读，状态不变）",
+          not ok_r and cb5.state == "OPEN" and info_r["cooldown_elapsed"] is False)
+    now[0] += 61
+    ok_r, info_r = cb5.recovery_ready()
+    check("OPEN 冷却期满 → 就绪（仍保持 OPEN 不改状态）",
+          ok_r and cb5.state == "OPEN")
+    cb5.allow()                        # 进入 HALF_OPEN，探针已发出
+    ok_r, info_r = cb5.recovery_ready()
+    check("HALF_OPEN 探针已消耗 → 未就绪（只读，不改状态）",
+          not ok_r and cb5.state == "HALF_OPEN"
+          and info_r["probe_available"] is False)
+    now[0] += 61                       # 探针超时窗口过后，视为可重新探测
+    ok_r, info_r = cb5.recovery_ready()
+    check("HALF_OPEN 探针超时后 → 就绪", ok_r
+          and info_r["probe_available"] is True)
 
     print("SELFTEST %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1

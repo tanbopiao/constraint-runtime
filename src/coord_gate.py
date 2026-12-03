@@ -15,13 +15,17 @@
 # limitations under the License.
 
 # -*- coding: utf-8 -*-
-"""coord_gate.py — 约束运行时·协同闸 v0.1（多智能体协同，2026-11-28）
+"""coord_gate.py — 约束运行时·协同闸 v0.2（多智能体协同，2026-11-28）
 
 定位：对齐《元枢 Agent OS 能力对齐规范 v0.1》「横切·多智能体协同」层，
 落地《T-02 多智能体仲裁与协同细则 v1.3》的可执行算子。细则管事实层
 冲突的消解与多实例协同边界，本件把其中可确定性判定的部分做成代码：
 语义三分类（CONFLICT/COMPLEMENT/IRRELEVANT）仍由调用方（或轻量模型）
 给出，本闸负责规则校验、仲裁执行与全程留痕——裁判与被测不同源。
+
+v0.2（2026-12-03，AIIA 预对标缺口 #2）：组合行为人工关口内部改调
+approval_gate 统一确认算子（确认人/凭据/超时/升级在闸内闭环），
+对外行为不变——pending_human/否决终局/同因缓存语义与 v0.1 一致。
 
 核心概念（条款号对应细则 v1.3）：
 - 写入追加不覆盖（3.1）：条目只追加，作废是视图标记，无原地改删；
@@ -62,6 +66,8 @@ import math
 import os
 import time
 
+from approval_gate import ApprovalGate
+
 
 def _entry_hash(seq, ts, event, detail, prev):
     payload = json.dumps({"seq": seq, "ts": ts, "event": event,
@@ -93,7 +99,14 @@ class CoordGate:
         self.mids = {}             # mid -> 条目视图
         self._combo_cache = {}     # 同因否决缓存：fingerprint -> verdict
         self._combo_wl = {"v1": set()}  # 版本化组合行为白名单
+        self._combo_apids = {}     # fingerprint -> approval_gate 请求号
         self._seq = 0
+        # v0.2：组合行为人工关口内部走 approval_gate 统一确认算子。
+        # 本闸代持一个内部确认人（凭据只在本闸内存，确认即人工裁决本身）；
+        # 对外 human_verdict 行为与 v0.1 完全一致。
+        self._approval = ApprovalGate()
+        self._approval.register_confirmer(
+            "__coord_internal__", "coord-gate-internal", roles=["*"])
         if chain_path and os.path.exists(chain_path):
             self._load_chain()
 
@@ -350,8 +363,9 @@ class CoordGate:
     # ---------- 组合行为风控（6.5~6.6 / 条款 3.2） ----------
 
     def combo_check(self, action, agents, whitelist_version="v1"):
-        """组合行为校验：白名单内放行；白名单外进人工关口——材料备妥，
-        点头必须来自用户；同因否决缓存，不重复打扰。"""
+        """组合行为校验：白名单内放行；白名单外进人工关口——材料备妥
+        （内部同步在 approval_gate 挂确认请求），点头必须来自用户；
+        同因否决缓存，不重复打扰。"""
         fp = hashlib.sha256(json.dumps([action, sorted(agents)],
                                        ensure_ascii=False).encode()).hexdigest()
         if fp in self._combo_cache:
@@ -365,6 +379,16 @@ class CoordGate:
                                          "agents": sorted(agents),
                                          "wl": whitelist_version})
             return True, {"verdict": "allowed"}
+        # v0.2：人工关口材料备妥同步挂入 approval_gate（确认人/凭据/
+        # 超时/升级在闸内闭环）；同因同请求号，不重复堆积。
+        apid = self._combo_apids.get(fp)
+        if apid is None:
+            apid = "combo-" + fp[:16]
+            ok_req, _ = self._approval.request(
+                apid, action, risk_level=4, required=1, roles=["*"],
+                requester="coord_gate")
+            if ok_req:
+                self._combo_apids[fp] = apid
         self._append("combo_pending_human", {"action": action,
                                              "agents": sorted(agents),
                                              "wl": whitelist_version})
@@ -373,9 +397,23 @@ class CoordGate:
 
     def human_verdict(self, action, agents, approve, whitelist_version="v1"):
         """人工关口裁决：否决为终局并缓存同因（条款 3.2）；批准则把
-        组合动作写入白名单（版本化，权重/规则变更留痕）。"""
+        组合动作写入白名单（版本化，权重/规则变更留痕）。
+        v0.2：裁决同步落 approval_gate（否决走 reject、批准走 confirm；
+        已否决/已过期的请求批准时按升级链重开再确认），对外行为不变。"""
         fp = hashlib.sha256(json.dumps([action, sorted(agents)],
                                        ensure_ascii=False).encode()).hexdigest()
+        apid = self._combo_apids.get(fp)
+        if apid is not None:
+            req = self._approval.get_request(apid)
+            if req is not None:
+                if req["status"] == "pending":
+                    self._approval.confirm(apid, "__coord_internal__",
+                                           "coord-gate-internal")
+                elif approve and req["status"] in ("vetoed", "expired"):
+                    # 批准为新的人工决定：按升级链重开再确认
+                    self._approval.escalate(apid, ["*"])
+                    self._approval.confirm(apid, "__coord_internal__",
+                                           "coord-gate-internal")
         if approve:
             self._combo_cache.pop(fp, None)   # 批准为新的人工决定，清同因缓存
             self._combo_wl.setdefault(whitelist_version, set()).add(action)
@@ -383,6 +421,12 @@ class CoordGate:
                                            "agents": sorted(agents),
                                            "wl": whitelist_version})
             return True, "whitelisted"
+        if apid is not None:
+            req = self._approval.get_request(apid)
+            if req is not None and req["status"] == "pending":
+                self._approval.reject(apid, "__coord_internal__",
+                                      "coord-gate-internal",
+                                      reason="combo_veto")
         self._combo_cache[fp] = "vetoed"
         self._append("human_veto", {"action": action, "agents": sorted(agents)})
         return False, "vetoed_final"

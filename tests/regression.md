@@ -26,6 +26,7 @@
 | 2026-12-03 | 熔断停机器：HALF_OPEN 探针发出后调用方挂死/崩溃（既不 success 也不 failure），熔断器永久停在 HALF_OPEN，allow() 永久拒绝且无恢复路径——单次探针超时即永久停机（改探针超一个冷却期无回音复位回 OPEN 重新冷却，0.5.5） | src/circuit_breaker.py selftest cb4 组 | 探针窗口内其余拒绝／超时后复位回 OPEN／重新冷却后新探针放行／新探针成功回 CLOSED |
 | 2026-12-03 | 协同闸 NaN 哨兵绕过仲裁阈值：置信度写入无校验，NaN 与任何阈值比较恒 False，同层级下自动仲裁阈值守卫失效、合法高置信条目被 superseded 而毒化条目保持 active（改写入口 isfinite＋[0,1] 值域校验、仲裁侧有限性守卫拒绝 invalid_confidence，0.5.6） | src/coord_gate.py selftest 第 16 组 | NaN 置信度写入拒绝／历史链 NaN 仲裁拒绝／双方保持 active 不误杀 |
 | 2026-12-03 | 协同闸联邦投票权重未校验：负权重可压过正票翻转仲裁结果，NaN/inf 权重使 max 判定失真（改权重 float 换算＋非负有限校验拒绝 invalid_weight，0.5.6）；同修仲裁回执 before 字段在改后取值致与 after 恒相同（改改前快照） | src/coord_gate.py selftest 第 16 组 | 负权重拒绝／非有限权重拒绝／回执 before 为改前状态 |
+| 2026-12-03 | AIIA 预对标缺口 #2/#3（人工确认通用化＋接管恢复状态机）：高风险人工确认原仅挂组合行为关口，任务级/工具级无统一入口；人工接管后的恢复路径无运行时语义（改 approval_gate 统一确认算子——确认人按角色注册、凭据盐化哈希常数时间比较、同因否决缓存、超时按档位 fail-closed、否决/超时可升级且升级链留痕；runtime_harness 五态接管状态机——恢复前三项自检（熔断解除＋台账验链＋影子抽样零破口）缺一即拒、每步入链、恢复后再熔断自动回退接管态，0.7.0） | src/approval_gate.py selftest、src/runtime_harness.py selftest 第 16/17 组、src/circuit_breaker.py selftest cb5 组、examples/tenant_expense.py approval_flow | pending 拒绝／错凭据仍拒／approved 放行／L4 双确认达标／否决拒绝／未知请求拒绝／超时默认拒绝／confirmations 兼容路径不变／非法状态流转拒／抽样破口拒恢复／三项齐备 RESTORED／审计闭环／恢复后再熔断回退且标记恢复失败／回退后管线拒绝／台账验链失败拒恢复／接管全程入链且篡改可发现 |
 
 ## 约定
 

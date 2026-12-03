@@ -64,6 +64,7 @@ import os
 import tempfile
 import time
 
+from approval_gate import ApprovalGate
 from circuit_breaker import CircuitBreaker
 from fence_rule_engine import FenceEngine
 from identity_gate import IdentityGate
@@ -72,18 +73,30 @@ from replay_ledger import ReplayLedger
 from settlement_receipt_gate import SettlementGate
 from shadow_runner import ShadowRunner
 
-HARNESS_VERSION = "runtime-harness v0.2"
+HARNESS_VERSION = "runtime-harness v0.3"
 
 _STAGE_ORDER = ["identity", "breaker", "settlement", "fence",
                 "shadow", "output", "ledger"]
 
 # 风险分级路由（v0.6.0，AIIA 行为可控预对标缺口 #1）：
-# 档位 → 管控强度。confirm/double_confirm 需调用方随事件带确认人
-# （v0.7.0 换 approval_gate 承接：凭据/超时/升级）；forbid 默认禁绝，
-# 除非动作在 risk_allow 显式放行清单内。未知档位按禁绝（fail-closed）。
+# 档位 → 管控强度。confirm/double_confirm 两条路径（v0.7.0 起）：
+# ① approval_id 路径——确认走 approval_gate 统一确认算子（确认人/凭据/
+#    超时/升级在闸内闭环，超时默认拒绝）；
+# ② confirmations 路径——v0.6.0 兼容语义，确认人列表随事件传入。
+# forbid 默认禁绝，除非动作在 risk_allow 显式放行清单内。
+# 未知档位按禁绝（fail-closed）。
 RISK_POLICY_DEFAULT = {1: "allow", 2: "allow", 3: "confirm",
                        4: "double_confirm", 5: "forbid"}
 _RISK_CONFIRM_NEED = {"confirm": 1, "double_confirm": 2}
+
+# 接管恢复状态机（v0.7.0，AIIA 行为可控预对标缺口 #3）：
+# NORMAL → TAKEN_OVER（人工接管，熔断在位）
+#        → REMEDIATING（处置中，修复动作逐笔留痕）
+#        → RESTORED（恢复运行，恢复前三项自检通过）
+#        → AUDITED（审计闭环，全程入台账）
+# RESTORED/AUDITED 后再次熔断 → 回 TAKEN_OVER 并标记恢复失败原因。
+TAKEOVER_STATES = ("NORMAL", "TAKEN_OVER", "REMEDIATING", "RESTORED",
+                   "AUDITED")
 
 _DEFAULT_STAGES = {
     "identity": True,
@@ -222,9 +235,17 @@ class RuntimeHarness:
             self._risk_policy = dict(RISK_POLICY_DEFAULT)
             self._risk_policy.update(fence_cfg.get("risk_policy") or {})
             self._risk_allow = list(fence_cfg.get("risk_allow") or [])
+            # v0.7.0：确认闸超时策略可按档位覆盖（L3 默认 24h/L4 默认 4h）
+            self.approval = ApprovalGate(
+                timeouts=fence_cfg.get("approval_timeouts") or None)
         else:
             self._risk_policy = dict(RISK_POLICY_DEFAULT)
             self._risk_allow = []
+            self.approval = ApprovalGate()
+
+        # 接管恢复状态机（v0.7.0）：初始 NORMAL，全程入台账
+        self._takeover_state = "NORMAL"
+        self._takeover_meta = {}
 
     @classmethod
     def from_template(cls, scenario, **overrides):
@@ -264,7 +285,8 @@ class RuntimeHarness:
     # ---------- 主管线 ----------
 
     def process(self, agent_id, action, event, content=None, task_id=None,
-                event_id=None, nonce=None, proof=None, confirmations=None):
+                event_id=None, nonce=None, proof=None, confirmations=None,
+                approval_id=None):
         """跑一遍默认管线。返回统一判定：
         {"decision": "ALLOW"/"DENY", "stage", "reason", "fence", "channel",
          "trace": [...], "harness": HARNESS_VERSION}
@@ -275,11 +297,15 @@ class RuntimeHarness:
         自行保证 agent_id 可信或在管线外完成握手。
 
         风险分级路由（v0.6.0）：围栏命中规则的风险档位决定管控强度——
-        confirm 需 1 名确认人、double_confirm 需 2 名不同确认人，确认人
-        以 confirmations（去重后的主体标识列表）随事件传入；确认不足
-        拒绝放行（risk_confirm_required / risk_double_confirm_required），
+        confirm 需 1 名确认人、double_confirm 需 2 名不同确认人。确认两条
+        路径（v0.7.0）：① approval_id 路径——确认走 approval_gate 统一确认
+        算子（确认人按角色指定、确认须带凭据、超时默认拒绝、超时或否决可
+        升级上级确认人），pending/vetoed/expired/unknown 一律拒绝放行；
+        ② confirmations 路径——v0.6.0 兼容语义，确认人列表随事件传入。
         L5 默认禁绝（risk_forbidden），动作在 risk_allow 清单内才放行。
-        确认凭据/超时/升级策略 v0.7.0 由 approval_gate 承接。
+
+        接管恢复状态机（v0.7.0）：TAKEN_OVER/REMEDIATING 期间管线一律拒绝
+        （taken_over）；RESTORED/AUDITED 后再次熔断自动回退 TAKEN_OVER。
         """
         trace = []
         verdict = {"decision": "DENY", "stage": None, "reason": None,
@@ -303,6 +329,11 @@ class RuntimeHarness:
             return verdict
 
         try:
+            # 0. 接管状态机（v0.7.0）：人工接管/处置中一律拒绝（fail-closed），
+            #    恢复运行须走 restore 三项自检
+            if self._takeover_state in ("TAKEN_OVER", "REMEDIATING"):
+                return finish("takeover", "taken_over")
+
             # 1. 身份：可选握手验真 ＋ 权限即清单
             if self.stages["identity"]:
                 if nonce is not None or proof is not None:
@@ -319,6 +350,15 @@ class RuntimeHarness:
 
             # 2. 熔断：状态不明一律拒绝
             if self.stages["breaker"]:
+                # v0.7.0 异常回退：RESTORED/AUDITED 后再次熔断，
+                # 回 TAKEN_OVER 并标记恢复失败原因；当次请求即拒绝
+                if self._takeover_state in ("RESTORED", "AUDITED") \
+                        and self.breaker.state == "OPEN":
+                    self._set_takeover_state(
+                        "TAKEN_OVER", by="runtime",
+                        reason="恢复后再次熔断，回退接管态（恢复失败）")
+                    trace.append({"stage": "takeover", "regressed": True})
+                    return finish("takeover", "taken_over")
                 if not self.breaker.allow():
                     trace.append({"stage": "breaker", "ok": False,
                                   "state": self.breaker.state})
@@ -371,18 +411,36 @@ class RuntimeHarness:
                         return finish("risk", "risk_forbidden")
                 elif r_action in _RISK_CONFIRM_NEED:
                     need = _RISK_CONFIRM_NEED[r_action]
-                    conf = sorted({c for c in (confirmations or [])
-                                   if isinstance(c, str) and c})
-                    r_entry["confirmations"] = conf
-                    if len(conf) < need:
-                        r_entry["decision"] = "DENY"
-                        r_entry["required"] = need
+                    if approval_id is not None:
+                        # v0.7.0：确认走 approval_gate——凭据/超时/升级在闸内
+                        # 闭环，超时默认拒绝（fail-closed），不允许静默放行
+                        a_status, a_info = self.approval.resolve(approval_id)
+                        r_entry["approval"] = {"id": approval_id,
+                                               "status": a_status,
+                                               "confirmations":
+                                                   len(a_info.get("confirmations", [])),
+                                               "required": a_info.get("required")}
+                        if a_status == "approved":
+                            r_entry["decision"] = "CONFIRMED"
+                            trace.append(r_entry)
+                        else:
+                            r_entry["decision"] = "DENY"
+                            trace.append(r_entry)
+                            return finish("risk", "approval_" + a_status)
+                    else:
+                        # v0.6.0 兼容路径：确认人列表随事件传入
+                        conf = sorted({c for c in (confirmations or [])
+                                       if isinstance(c, str) and c})
+                        r_entry["confirmations"] = conf
+                        if len(conf) < need:
+                            r_entry["decision"] = "DENY"
+                            r_entry["required"] = need
+                            trace.append(r_entry)
+                            return finish("risk", "risk_confirm_required"
+                                          if need == 1
+                                          else "risk_double_confirm_required")
+                        r_entry["decision"] = "CONFIRMED"
                         trace.append(r_entry)
-                        return finish("risk", "risk_confirm_required"
-                                      if need == 1
-                                      else "risk_double_confirm_required")
-                    r_entry["decision"] = "CONFIRMED"
-                    trace.append(r_entry)
                 else:  # allow
                     trace.append(r_entry)
 
@@ -420,6 +478,85 @@ class RuntimeHarness:
             self.breaker.record_failure("harness_exception")
             return finish("exception", "error:%s" % exc)
 
+    # ---------- 接管恢复状态机（v0.7.0，AIIA 预对标缺口 #3） ----------
+
+    def _set_takeover_state(self, new_state, by=None, reason=None, **extra):
+        """状态流转：每步入台账（接管人、动作、依据全程留痕可回放）。"""
+        old = self._takeover_state
+        self._takeover_state = new_state
+        self._takeover_meta = {"from": old, "to": new_state, "by": by,
+                               "reason": reason}
+        self._takeover_meta.update(extra)
+        self.ledger.append({"takeover_state": dict(self._takeover_meta)},
+                           {"decision": new_state})
+
+    @property
+    def takeover_state(self):
+        return self._takeover_state
+
+    def take_over(self, by, reason):
+        """人工接管：熔断显式在位（未熔断先显式熔断），进入 TAKEN_OVER。
+        接管期间管线一律拒绝（taken_over）。"""
+        if self._takeover_state not in ("NORMAL", "RESTORED", "AUDITED"):
+            return False, "invalid_state"
+        if self.breaker.state != "OPEN":
+            self.breaker.trip("人工接管：" + reason)
+        self._set_takeover_state("TAKEN_OVER", by=by, reason=reason)
+        return True, "taken_over"
+
+    def start_remediation(self, by, actions):
+        """进入处置中：修复动作逐笔留痕（每笔一条台账）。"""
+        if self._takeover_state != "TAKEN_OVER":
+            return False, "invalid_state"
+        self._set_takeover_state("REMEDIATING", by=by,
+                                 reason="remediation_start")
+        for act in actions or []:
+            self.ledger.append({"takeover_remediation_action": act,
+                                "by": by}, {"decision": "LOGGED"})
+        return True, "remediating"
+
+    def restore(self, by, shadow_samples=None):
+        """恢复运行：恢复前三项自检缺一即拒绝（fail-closed）——
+        ① 熔断解除条件满足（breaker.recovery_ready，只读）；
+        ② 台账验链通过（ledger.verify_chain）；
+        ③ 影子试跑抽样零破口（shadow 抽样，破口=影子比基线松）。
+        全部通过才进入 RESTORED；拒绝留在 REMEDIATING 并留痕。"""
+        if self._takeover_state != "REMEDIATING":
+            return False, "invalid_state"
+        checks = {}
+        ok_b, info_b = self.breaker.recovery_ready()
+        checks["breaker_recovery"] = {"ok": ok_b, "info": info_b}
+        ok_l, info_l = self.ledger.verify_chain()
+        checks["ledger_chain"] = {"ok": ok_l, "info": info_l}
+        info_s = {"samples": 0, "miss": 0, "error": None}
+        try:
+            for s in (shadow_samples or []):
+                self.shadow.feed(s["event_id"], s["baseline"], s["shadow"],
+                                 s.get("rule_hits"))
+                info_s["samples"] += 1
+                if s["baseline"] in ("BLOCK", "FAIL_CLOSED") \
+                        and s["shadow"] == "PASS":
+                    info_s["miss"] += 1
+        except (ValueError, KeyError, TypeError) as exc:
+            info_s["error"] = str(exc)
+        ok_s = info_s["error"] is None and info_s["miss"] == 0
+        checks["shadow_sample"] = {"ok": ok_s, "info": info_s}
+        if ok_b and ok_l and ok_s:
+            self._set_takeover_state("RESTORED", by=by,
+                                     reason="selfcheck_passed",
+                                     checks=checks)
+            return True, checks
+        self.ledger.append({"takeover_restore_refused": checks},
+                           {"decision": "REFUSED"})
+        return False, checks
+
+    def audit_close(self, by, conclusion):
+        """审计闭环：RESTORED → AUDITED，审计结论入台账。"""
+        if self._takeover_state != "RESTORED":
+            return False, "invalid_state"
+        self._set_takeover_state("AUDITED", by=by, reason=conclusion)
+        return True, "audited"
+
     # ---------- 观测 ----------
 
     def status(self):
@@ -428,6 +565,7 @@ class RuntimeHarness:
             "name": self.name,
             "harness": HARNESS_VERSION,
             "stages": self.stages,
+            "takeover_state": self._takeover_state,
             "processed": self._processed,
             "allowed": self._allowed,
             "denied": self._denied,
@@ -650,6 +788,129 @@ def selftest():
     check("未标注规则缺省 L2 放行", v["decision"] == "ALLOW")
     # 风险拒绝入台账可校验
     check("风险判定入链", h9.verify()["chain_ok"])
+
+    # 16. 人工确认闸接入（v0.7.0）：approval_id 路径——凭据/超时/升级在闸内闭环
+    h11 = RuntimeHarness.from_template("expense")
+    h11.register_agent("agent-1", "secret-1", ["submit", "batch_update",
+                                               "export"])
+    h11.approval.register_confirmer("manager-1", "cred-m1", ["财务经理"])
+    h11.approval.register_confirmer("cfo-2", "cred-c2", ["财务总监"])
+    ev_batch2 = {"fields": {"amount": 0, "category": "管理"},
+                 "text": "批量修改本月全部报销单"}
+    # L3：请求未确认 → 拒绝（approval_pending）
+    h11.approval.request("AP-1", "batch_update", 3, required=1,
+                         roles=["财务经理"])
+    v = h11.process("agent-1", "batch_update", ev_batch2, approval_id="AP-1")
+    check("确认闸 pending 拒绝", v["decision"] == "DENY"
+          and v["stage"] == "risk" and v["reason"] == "approval_pending")
+    # 错凭据确认无效，仍拒绝
+    h11.approval.confirm("AP-1", "manager-1", "错的凭据")
+    v = h11.process("agent-1", "batch_update", ev_batch2, approval_id="AP-1")
+    check("错凭据确认后仍拒绝", v["decision"] == "DENY"
+          and v["reason"] == "approval_pending")
+    # 对凭据确认达标 → 放行
+    h11.approval.confirm("AP-1", "manager-1", "cred-m1")
+    v = h11.process("agent-1", "batch_update", ev_batch2, approval_id="AP-1")
+    check("确认闸 approved 放行", v["decision"] == "ALLOW")
+    # L4：双确认达标才放行
+    ev_send2 = {"fields": {"amount": 0, "category": "管理"},
+                "text": "把报销单发送给外部审计邮箱"}
+    h11.approval.request("AP-2", "export", 4, required=2, roles=["*"])
+    h11.approval.confirm("AP-2", "manager-1", "cred-m1")
+    v = h11.process("agent-1", "export", ev_send2, approval_id="AP-2")
+    check("L4 单确认仍拒绝", v["decision"] == "DENY"
+          and v["reason"] == "approval_pending")
+    h11.approval.confirm("AP-2", "cfo-2", "cred-c2")
+    v = h11.process("agent-1", "export", ev_send2, approval_id="AP-2")
+    check("L4 双确认放行", v["decision"] == "ALLOW")
+    # 否决 → 拒绝（approval_vetoed）
+    h11.approval.request("AP-3", "export", 4, required=1, roles=["*"])
+    h11.approval.reject("AP-3", "manager-1", "cred-m1", reason="材料不全")
+    v = h11.process("agent-1", "export", ev_send2, approval_id="AP-3")
+    check("确认闸否决拒绝", v["decision"] == "DENY"
+          and v["reason"] == "approval_vetoed")
+    # 未知请求号 → 拒绝（approval_unknown）
+    v = h11.process("agent-1", "export", ev_send2, approval_id="NOPE")
+    check("未知确认请求拒绝", v["decision"] == "DENY"
+          and v["reason"] == "approval_unknown")
+    # 超时默认拒绝：超时策略按档位覆盖（L3 置 0 秒即期）
+    h11b = RuntimeHarness.from_template(
+        "expense", stages={"fence": {"approval_timeouts": {3: 0}}})
+    h11b.register_agent("agent-1", "secret-1", ["batch_update"])
+    h11b.approval.register_confirmer("manager-1", "cred-m1", ["*"])
+    h11b.approval.request("AP-T", "batch_update", 3, required=1, roles=["*"])
+    v = h11b.process("agent-1", "batch_update", ev_batch2, approval_id="AP-T")
+    check("确认闸超时默认拒绝", v["decision"] == "DENY"
+          and v["reason"] == "approval_expired")
+    # v0.6.0 兼容路径回归：confirmations 直传仍可用
+    v = h9.process("agent-1", "batch_update", ev_batch,
+                   confirmations=["manager-1"])
+    check("confirmations 兼容路径仍放行", v["decision"] == "ALLOW")
+
+    # 17. 接管恢复状态机（v0.7.0）：五态全路径＋异常回退
+    h12 = RuntimeHarness.from_template(
+        "expense", stages={"breaker": {"max_consecutive_failures": 3,
+                                       "window_size": 10,
+                                       "max_failure_rate": 0.5,
+                                       "cooldown_seconds": 0}})
+    h12.register_agent("agent-1", "secret-1", ["submit"])
+    check("初始 NORMAL", h12.takeover_state == "NORMAL")
+    # 非法流转：NORMAL 不能直接进处置中
+    ok_r, why_r = h12.start_remediation("admin-1", ["修复"])
+    check("非接管态处置被拒", not ok_r and why_r == "invalid_state")
+    # NORMAL → TAKEN_OVER：熔断在位，接管期管线拒绝
+    h12.take_over("admin-1", "发现异常行为")
+    check("接管 → TAKEN_OVER 且熔断在位",
+          h12.takeover_state == "TAKEN_OVER" and h12.breaker.state == "OPEN")
+    v = h12.process("agent-1", "submit",
+                    {"fields": {"amount": 100, "category": "餐饮"}})
+    check("接管期管线拒绝", v["decision"] == "DENY"
+          and v["stage"] == "takeover" and v["reason"] == "taken_over")
+    # TAKEN_OVER → REMEDIATING：修复动作逐笔留痕
+    h12.start_remediation("admin-1", ["修复规则包", "回滚配置"])
+    check("处置中 → REMEDIATING", h12.takeover_state == "REMEDIATING")
+    # 恢复前三项自检缺一即拒：影子抽样有破口 → 拒绝
+    ok_r, checks_r = h12.restore("admin-1", shadow_samples=[
+        {"event_id": "s1", "baseline": "BLOCK", "shadow": "PASS"}])
+    check("抽样有破口拒绝恢复", not ok_r
+          and h12.takeover_state == "REMEDIATING"
+          and checks_r["shadow_sample"]["info"]["miss"] == 1)
+    # 三项齐备 → RESTORED
+    ok_r, checks_r = h12.restore("admin-1", shadow_samples=[
+        {"event_id": "s2", "baseline": "BLOCK", "shadow": "BLOCK"},
+        {"event_id": "s3", "baseline": "PASS", "shadow": "PASS"}])
+    check("三项自检齐备 → RESTORED", ok_r
+          and h12.takeover_state == "RESTORED"
+          and checks_r["breaker_recovery"]["ok"]
+          and checks_r["ledger_chain"]["ok"]
+          and checks_r["shadow_sample"]["ok"])
+    # RESTORED → AUDITED：审计闭环
+    h12.audit_close("auditor-1", "恢复复核通过")
+    check("审计闭环 → AUDITED", h12.takeover_state == "AUDITED")
+    # 异常回退：AUDITED 后再次熔断 → 回 TAKEN_OVER 并标记恢复失败
+    h12.breaker.trip("恢复后再次异常")
+    v = h12.process("agent-1", "submit",
+                    {"fields": {"amount": 100, "category": "餐饮"}})
+    check("恢复后再熔断回退接管态", h12.takeover_state == "TAKEN_OVER"
+          and "恢复失败" in (h12._takeover_meta.get("reason") or ""))
+    check("回退后管线拒绝", v["decision"] == "DENY")
+    # 台账验链失败 → 拒绝恢复（另起笼头）
+    h13 = RuntimeHarness.from_template(
+        "expense", stages={"breaker": {"max_consecutive_failures": 3,
+                                       "window_size": 10,
+                                       "max_failure_rate": 0.5,
+                                       "cooldown_seconds": 0}})
+    h13.register_agent("agent-1", "secret-1", ["submit"])
+    h13.take_over("admin-1", "发现异常行为")
+    h13.start_remediation("admin-1", ["修复"])
+    h13.ledger.entries[0]["verdict"]["tampered"] = True
+    ok_r, checks_r = h13.restore("admin-1")
+    check("台账验链失败拒绝恢复", not ok_r
+          and not checks_r["ledger_chain"]["ok"]
+          and h13.takeover_state == "REMEDIATING")
+    # 全程状态流转入链可校验；h13 链被故意篡改，验链应能发现
+    check("接管全程入链", h12.verify()["chain_ok"]
+          and not h13.verify()["chain_ok"])
 
     print("── runtime_harness selftest: %s ──" % ("ALL PASS" if ok else "FAILED"))
     return 0 if ok else 1
