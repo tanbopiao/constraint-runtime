@@ -53,6 +53,7 @@ import hmac
 import json
 import os
 import secrets
+import tempfile
 import time
 
 
@@ -71,6 +72,7 @@ class IdentityGate:
         self.entries = []
         self.agents = {}     # agent_id -> {"fp": hex, "perms": set, "revoked": bool}
         self._used_nonce = set()
+        self._legacy = False    # 旧格式链标记：fail-closed 拒写（v0.7.5）
         if chain_path and os.path.exists(chain_path):
             self._load_chain()
 
@@ -98,6 +100,39 @@ class IdentityGate:
     def _load_chain(self):
         with open(self.chain_path, encoding="utf-8") as f:
             self.entries = [json.loads(line) for line in f if line.strip()]
+        self._rebuild_from_chain()
+
+    def _rebuild_from_chain(self):
+        """链重放重建内存态（v0.7.5）。
+
+        此前 _load_chain 只重建 entries，身份表（含吊销态）随重启全失：
+        已登记身份全部 unknown_agent、重注册绕过 already_registered 查重、
+        吊销终局被重启遗忘。且 register 事件 detail 只存 agent+perms 不存
+        口令指纹，链重放想重建也没有字段（与 0.7.3/0.7.4 恢复路径半重建
+        同族）。现 register 事件携带指纹（盐化哈希，非口令原文），加载时
+        两遍扫描：第一遍 legacy 判定（全有或全无，不做部分重建）——任何
+        register 事件缺指纹即整条链 legacy；第二遍重建身份表。legacy 链
+        只保留审计，写路径一律拒绝 legacy_chain_not_rebuildable。
+        """
+        # 第一遍：legacy 判定
+        for e in self.entries:
+            if e.get("event") == "register" and "fp" not in (e.get("detail") or {}):
+                self._legacy = True
+                return
+        # 第二遍：重建身份表
+        for e in self.entries:
+            d = e.get("detail") or {}
+            if e.get("event") == "register":
+                self.agents[d["agent"]] = {"fp": d["fp"],
+                                           "perms": set(d["perms"]),
+                                           "revoked": False}
+            elif e.get("event") == "revoke":
+                if d.get("agent") in self.agents:
+                    self.agents[d["agent"]]["revoked"] = True
+
+    def _write_guard(self):
+        """legacy 链写路径拦截：旧格式链只读审计，拒绝新写入。"""
+        return not self._legacy
 
     def verify_chain(self):
         prev = "GENESIS"
@@ -122,14 +157,26 @@ class IdentityGate:
             (IdentityGate.fingerprint(secret) + nonce).encode("utf-8")).hexdigest()
 
     def register(self, agent_id, secret, perms):
+        if not self._write_guard():
+            return False, "legacy_chain_not_rebuildable"
+        # v0.7.5 契约收紧：perms 须为字符串集合。字符串实参会被 set()
+        # 逐字迭代成单字权限（"read" -> {'r','e','a','d'}），authorize
+        # 对单字动作放行，权限语义静默失真（与 0.1.14 采样输出逐字迭代
+        # 同族），fail-closed 拒绝注册。
+        if isinstance(perms, str) or not hasattr(perms, "__iter__") or \
+                not all(isinstance(p, str) for p in perms):
+            return False, "perms_must_be_string_collection"
         if agent_id in self.agents:
             return False, "already_registered"
         self.agents[agent_id] = {"fp": self.fingerprint(secret),
                                  "perms": set(perms), "revoked": False}
-        self._append("register", {"agent": agent_id, "perms": sorted(perms)})
+        self._append("register", {"agent": agent_id, "perms": sorted(perms),
+                                  "fp": self.agents[agent_id]["fp"]})
         return True, "registered"
 
     def revoke(self, agent_id):
+        if not self._write_guard():
+            return False, "legacy_chain_not_rebuildable"
         if agent_id not in self.agents:
             return False, "unknown_agent"
         self.agents[agent_id]["revoked"] = True
@@ -257,6 +304,64 @@ def selftest():
     g.entries[0]["detail"]["agent"] = "tampered"
     ok, detail = g.verify_chain()
     check("篡改可发现", (not ok) and detail["broken_at_seq"] == 1)
+
+    # 11 重启后身份表重建（v0.7.5）：握手照常通过
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "chain.jsonl")
+        g = IdentityGate(chain_path=p)
+        g.register("a7", "s7", {"read"})
+        g2 = IdentityGate(chain_path=p)
+        ch = g2.challenge("a7")
+        ok, why = g2.handshake("a7", ch["nonce"],
+                               IdentityGate.proof_of("s7", ch["nonce"]))
+        check("重启后身份表重建握手通过", ok and why == "authenticated")
+
+    # 12 重启后吊销态保留（v0.7.5）
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "chain.jsonl")
+        g = IdentityGate(chain_path=p)
+        g.register("a8", "s8", {"read"})
+        g.revoke("a8")
+        g2 = IdentityGate(chain_path=p)
+        ok, why = g2.authorize("a8", "read")
+        check("重启后吊销态保留", (not ok) and why == "revoked")
+
+    # 13 重启后重注册查重仍拒绝（v0.7.5）
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "chain.jsonl")
+        g = IdentityGate(chain_path=p)
+        g.register("a9", "s9", {"read"})
+        g2 = IdentityGate(chain_path=p)
+        ok, why = g2.register("a9", "s9", {"read"})
+        check("重启后重注册查重拒绝", (not ok) and why == "already_registered")
+
+    # 14 legacy 链写路径拒绝（v0.7.5）：缺指纹的旧格式 register 事件令
+    # 链不可重建，写路径 fail-closed
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "legacy.jsonl")
+        ts = "2026-12-04T07:43:00+08:00"
+        det = {"agent": "old", "perms": ["read"]}
+        e1 = {"seq": 1, "ts": ts, "event": "register", "detail": det,
+              "prev": "GENESIS",
+              "hash": _entry_hash(1, ts, "register", det, "GENESIS")}
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(json.dumps(e1, ensure_ascii=False, sort_keys=True) + "\n")
+        g = IdentityGate(chain_path=p)
+        ok, why = g.register("new", "sn", {"read"})
+        check("legacy 链写路径拒绝",
+              (not ok) and why == "legacy_chain_not_rebuildable")
+        ok2, _ = g.verify_chain()
+        check("legacy 链审计仍可查", ok2 and len(g.entries) == 1)
+
+    # 15 perms 字符串实参拒绝注册（v0.7.5 契约收紧）
+    g = IdentityGate()
+    ok, why = g.register("a10", "s10", "read")
+    check("perms 字符串实参拒绝", (not ok) and why == "perms_must_be_string_collection")
+
+    # 16 perms 含非字符串元素拒绝（v0.7.5）
+    g = IdentityGate()
+    ok, why = g.register("a11", "s11", ["read", 3])
+    check("perms 非字符串元素拒绝", (not ok) and why == "perms_must_be_string_collection")
 
     passed = sum(1 for _, c in results if c)
     for name, cond in results:
