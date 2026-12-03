@@ -65,7 +65,14 @@ import re
 import sys
 from collections import defaultdict
 
-ENGINE_VERSION = "fence-rule-engine v0.1"
+ENGINE_VERSION = "fence-rule-engine v0.2"
+
+# 风险五档（AIIA 行为可控预对标缺口 #1，v0.6.0）：
+# 分级标签挂在规则上，命中即取最高档；未标注的命中规则缺省 L2；
+# 未命中任何 live 规则的事件按 L1（只读基线）。
+RISK_LEVELS = {1: "只读", 2: "低危写", 3: "批量改数据",
+               4: "对外发送", 5: "跨系统操作"}
+_DEFAULT_RISK = 2
 
 _ENGINE_COMPILED = {}  # pattern -> compiled（预编译缓存，0.5.0 评审修正）
 
@@ -143,6 +150,16 @@ class FenceEngine:
         self.package_version = pkg.get("version", "?")
         self.fail_closed = pkg.get("fail_closed", True)
         self.rules = pkg["rules"]
+        # 风险分级标签装配期校验（v0.6.0）：标了就必须是 1..5 的整数，
+        # 乱标在装配期即拒——分级错了比没有分级更危险。
+        for rule in self.rules:
+            if "risk_level" in rule:
+                rl = rule["risk_level"]
+                if not isinstance(rl, int) or isinstance(rl, bool) \
+                        or rl not in RISK_LEVELS:
+                    raise ValueError(
+                        "rule %s: risk_level must be int in %s"
+                        % (rule.get("id", "?"), sorted(RISK_LEVELS)))
         self._precompile_regex()
 
     def _precompile_regex(self):
@@ -170,8 +187,18 @@ class FenceEngine:
         self._load(self.rules_path)
 
     def evaluate(self, event):
-        """评估一个事件。返回 verdict dict，可直接入留痕。"""
-        hits, notes, errors = [], [], []
+        """评估一个事件。返回 verdict dict，可直接入留痕。
+
+        v0.6.0 起附带风险档位，规则语义按是否标注 risk_level 分两类：
+        - 带 risk_level 的 live 规则＝定档规则：命中只定档不拦截
+          （管控强度由编排层按档位路由），命中记入 risk_hits；
+        - 未标注的 live 规则＝拦截规则：命中即 BLOCK（原语义），
+          风险档位按缺省 L2 计（实际已被拦截，档位仅作留痕）；
+        - shadow 规则照旧只记不拦，不参与定档。
+        未命中任何 live 规则的事件按 L1 只读基线。
+        """
+        hits, notes, errors, risk_hits = [], [], [], []
+        risk = 1  # 未命中任何 live 规则 → L1 只读基线
         for rule in self.rules:
             rid = rule.get("id", "?")
             status = rule.get("status", "live")
@@ -182,16 +209,26 @@ class FenceEngine:
                 continue
             if not matched:
                 continue
-            entry = {"rule": rid, "title": rule.get("title", ""),
-                     "status": status, "message": rule.get("message", "")}
             if status == "shadow":
-                notes.append(entry)
+                notes.append({"rule": rid, "title": rule.get("title", ""),
+                              "status": status,
+                              "message": rule.get("message", "")})
                 self.stats[rid]["hits"] += 1
                 self.stats[rid]["notes"] += 1
+            elif "risk_level" in rule:
+                # 定档规则：只定档不拦截，管控强度交给编排层路由
+                risk_hits.append({"rule": rid, "title": rule.get("title", ""),
+                                  "risk_level": rule["risk_level"],
+                                  "message": rule.get("message", "")})
+                self.stats[rid]["hits"] += 1
+                risk = max(risk, rule["risk_level"])
             else:
-                hits.append(entry)
+                hits.append({"rule": rid, "title": rule.get("title", ""),
+                             "status": status,
+                             "message": rule.get("message", "")})
                 self.stats[rid]["hits"] += 1
                 self.stats[rid]["blocks"] += 1
+                risk = max(risk, _DEFAULT_RISK)
 
         if errors and self.fail_closed:
             return {"decision": "FAIL_CLOSED", "hits": hits, "notes": notes,
@@ -203,7 +240,9 @@ class FenceEngine:
         else:
             decision = "PASS"
         return {"decision": decision, "hits": hits, "notes": notes,
-                "errors": errors, "engine": ENGINE_VERSION}
+                "errors": errors, "risk_hits": risk_hits,
+                "risk_level": risk, "risk_name": RISK_LEVELS[risk],
+                "engine": ENGINE_VERSION}
 
     def shadow_report(self):
         """影子规则记账：转正评估的原料（零破口零误伤由人核对后拍板）。"""
@@ -298,6 +337,48 @@ def selftest():
             check("非法正则装配即拒", False)
         except re.error:
             check("非法正则装配即拒", True)
+
+        # 风险五档（v0.6.0）：命中取最高档 / 未标注缺省 L2 / 未命中 L1
+        risk_pkg = {"package": "风险包", "version": "t5", "fail_closed": True,
+                    "rules": [
+                        {"id": "RK1", "title": "批量操作", "status": "live",
+                         "risk_level": 3,
+                         "match": {"field": "text", "op": "contains",
+                                   "value": "批量"},
+                         "message": "批量操作"},
+                        {"id": "RK2", "title": "未标注规则", "status": "live",
+                         "match": {"field": "text", "op": "contains",
+                                   "value": "普通"},
+                         "message": "未标注风险档"},
+                    ]}
+        p5 = os.path.join(td, "risk.json")
+        with open(p5, "w", encoding="utf-8") as f:
+            json.dump(risk_pkg, f, ensure_ascii=False)
+        eng5 = FenceEngine(p5)
+        v = eng5.evaluate({"text": "批量修改全部报销单"})
+        check("命中 L3 定档规则 → 只定档不拦截",
+              v["decision"] == "PASS" and v["risk_level"] == 3
+              and v["risk_name"] == "批量改数据" and len(v["risk_hits"]) == 1)
+        v = eng5.evaluate({"text": "普通操作"})
+        check("命中未标注拦截规则 → BLOCK 且档位缺省 L2",
+              v["decision"] == "BLOCK" and v["risk_level"] == 2)
+        v = eng5.evaluate({"text": "无关事件"})
+        check("未命中任何 live 规则 → L1 基线", v["risk_level"] == 1)
+
+        # 风险档乱标：装配期即拒
+        bad_risk_pkg = {"package": "乱标包", "version": "t6",
+                        "fail_closed": True,
+                        "rules": [{"id": "RX", "risk_level": 9,
+                                   "match": {"field": "text", "op": "==",
+                                             "value": "x"}}]}
+        p6 = os.path.join(td, "bad_risk.json")
+        with open(p6, "w", encoding="utf-8") as f:
+            json.dump(bad_risk_pkg, f, ensure_ascii=False)
+        try:
+            FenceEngine(p6)
+            check("风险档乱标装配即拒", False)
+        except ValueError:
+            check("风险档乱标装配即拒", True)
 
     print("SELFTEST %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1

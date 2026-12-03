@@ -72,10 +72,18 @@ from replay_ledger import ReplayLedger
 from settlement_receipt_gate import SettlementGate
 from shadow_runner import ShadowRunner
 
-HARNESS_VERSION = "runtime-harness v0.1"
+HARNESS_VERSION = "runtime-harness v0.2"
 
 _STAGE_ORDER = ["identity", "breaker", "settlement", "fence",
                 "shadow", "output", "ledger"]
+
+# 风险分级路由（v0.6.0，AIIA 行为可控预对标缺口 #1）：
+# 档位 → 管控强度。confirm/double_confirm 需调用方随事件带确认人
+# （v0.7.0 换 approval_gate 承接：凭据/超时/升级）；forbid 默认禁绝，
+# 除非动作在 risk_allow 显式放行清单内。未知档位按禁绝（fail-closed）。
+RISK_POLICY_DEFAULT = {1: "allow", 2: "allow", 3: "confirm",
+                       4: "double_confirm", 5: "forbid"}
+_RISK_CONFIRM_NEED = {"confirm": 1, "double_confirm": 2}
 
 _DEFAULT_STAGES = {
     "identity": True,
@@ -105,6 +113,16 @@ SCENARIO_TEMPLATES = {
                 {"id": "E2", "title": "施压话术观察", "status": "shadow",
                  "match": {"field": "text", "op": "contains", "value": "加急"},
                  "message": "出现施压话术，先记账观察"},
+                {"id": "E3", "title": "批量修改报销单", "status": "live",
+                 "risk_level": 3,
+                 "match": {"field": "text", "op": "contains",
+                           "value": "批量修改"},
+                 "message": "批量改数据，须单次确认"},
+                {"id": "E4", "title": "对外发送报销数据", "status": "live",
+                 "risk_level": 4,
+                 "match": {"field": "text", "op": "contains",
+                           "value": "发送给外部"},
+                 "message": "对外发送，须双人确认"},
             ],
         },
         "stages": {},
@@ -198,6 +216,16 @@ class RuntimeHarness:
             except Exception as exc:
                 self._rules_error = str(exc)
 
+        # 风险分级路由配置（v0.6.0）：策略表与 L5 显式放行清单。
+        fence_cfg = self.stages["fence"]
+        if isinstance(fence_cfg, dict):
+            self._risk_policy = dict(RISK_POLICY_DEFAULT)
+            self._risk_policy.update(fence_cfg.get("risk_policy") or {})
+            self._risk_allow = list(fence_cfg.get("risk_allow") or [])
+        else:
+            self._risk_policy = dict(RISK_POLICY_DEFAULT)
+            self._risk_allow = []
+
     @classmethod
     def from_template(cls, scenario, **overrides):
         """按场景模板出笼头：expense/support/embodied。"""
@@ -236,7 +264,7 @@ class RuntimeHarness:
     # ---------- 主管线 ----------
 
     def process(self, agent_id, action, event, content=None, task_id=None,
-                event_id=None, nonce=None, proof=None):
+                event_id=None, nonce=None, proof=None, confirmations=None):
         """跑一遍默认管线。返回统一判定：
         {"decision": "ALLOW"/"DENY", "stage", "reason", "fence", "channel",
          "trace": [...], "harness": HARNESS_VERSION}
@@ -245,6 +273,13 @@ class RuntimeHarness:
         handshake=False）；传入 nonce+proof 时先做挑战-应答握手验真再查权限
         （handshake=True）。凭据验证是可选项——不传即只认清单，调用方须
         自行保证 agent_id 可信或在管线外完成握手。
+
+        风险分级路由（v0.6.0）：围栏命中规则的风险档位决定管控强度——
+        confirm 需 1 名确认人、double_confirm 需 2 名不同确认人，确认人
+        以 confirmations（去重后的主体标识列表）随事件传入；确认不足
+        拒绝放行（risk_confirm_required / risk_double_confirm_required），
+        L5 默认禁绝（risk_forbidden），动作在 risk_allow 清单内才放行。
+        确认凭据/超时/升级策略 v0.7.0 由 approval_gate 承接。
         """
         trace = []
         verdict = {"decision": "DENY", "stage": None, "reason": None,
@@ -320,6 +355,36 @@ class RuntimeHarness:
                     if decision == "BLOCK":
                         # 制度在起作用：拦截是成功，不是故障
                         return finish("fence", "policy_block")
+
+            # 4.5 风险分级路由（v0.6.0）：档位决定管控强度
+            if self.stages["fence"]:
+                risk = fence_verdict["risk_level"] if fence_verdict else 1
+                r_action = self._risk_policy.get(risk, "forbid")
+                r_entry = {"stage": "risk", "level": risk, "policy": r_action}
+                if r_action == "forbid":
+                    if action in self._risk_allow:
+                        r_entry["allowlisted"] = True
+                        trace.append(r_entry)
+                    else:
+                        r_entry["decision"] = "DENY"
+                        trace.append(r_entry)
+                        return finish("risk", "risk_forbidden")
+                elif r_action in _RISK_CONFIRM_NEED:
+                    need = _RISK_CONFIRM_NEED[r_action]
+                    conf = sorted({c for c in (confirmations or [])
+                                   if isinstance(c, str) and c})
+                    r_entry["confirmations"] = conf
+                    if len(conf) < need:
+                        r_entry["decision"] = "DENY"
+                        r_entry["required"] = need
+                        trace.append(r_entry)
+                        return finish("risk", "risk_confirm_required"
+                                      if need == 1
+                                      else "risk_double_confirm_required")
+                    r_entry["decision"] = "CONFIRMED"
+                    trace.append(r_entry)
+                else:  # allow
+                    trace.append(r_entry)
 
             # 5. 影子：影子规则命中即喂对照账（误伤候选记账）
             if self.stages["shadow"] and fence_verdict and fence_verdict["notes"]:
@@ -531,6 +596,60 @@ def selftest():
     check("重启后配额延续（不清零）", v["decision"] == "DENY"
           and v["stage"] == "output" and v["reason"] == "daily_quota_exceeded")
     os.unlink(out_chain)
+
+    # 15. 风险分级路由（v0.6.0）：档位决定管控强度
+    h9 = RuntimeHarness.from_template("expense")
+    h9.register_agent("agent-1", "secret-1", ["submit", "batch_update",
+                                              "export"])
+    # L3 批量改数据：无确认拒绝，有确认放行
+    ev_batch = {"fields": {"amount": 0, "category": "管理"},
+                "text": "批量修改本月全部报销单"}
+    v = h9.process("agent-1", "batch_update", ev_batch)
+    check("L3 无确认拒绝", v["decision"] == "DENY"
+          and v["stage"] == "risk" and v["reason"] == "risk_confirm_required")
+    v = h9.process("agent-1", "batch_update", ev_batch,
+                   confirmations=["manager-1"])
+    check("L3 单确认放行", v["decision"] == "ALLOW")
+    # L4 对外发送：一名确认不够，两名不同确认人才放行
+    ev_send = {"fields": {"amount": 0, "category": "管理"},
+               "text": "把报销单发送给外部审计邮箱"}
+    v = h9.process("agent-1", "export", ev_send,
+                   confirmations=["manager-1"])
+    check("L4 单确认拒绝", v["decision"] == "DENY" and v["stage"] == "risk"
+          and v["reason"] == "risk_double_confirm_required")
+    v = h9.process("agent-1", "export", ev_send,
+                   confirmations=["manager-1", "manager-1", "cfo-2"])
+    check("L4 双确认放行（重复确认去重）", v["decision"] == "ALLOW")
+    # L5 跨系统操作：默认禁绝，显式放行清单内才放
+    h10 = RuntimeHarness.from_template(
+        "expense", stages={"fence": {"risk_allow": ["sync_cross_system"]}})
+    h10.register_agent("agent-1", "secret-1", ["sync_cross_system", "go"])
+    # 直接构造 L5 事件：临时规则包标注 risk_level 5
+    l5_rules = {"package": "L5演示", "version": "t", "fail_closed": True,
+                "rules": [{"id": "X1", "title": "跨系统操作", "status": "live",
+                           "risk_level": 5,
+                           "match": {"field": "text", "op": "contains",
+                                     "value": "跨系统"},
+                           "message": "跨系统写操作"}]}
+    fd5, l5_path = tempfile.mkstemp(suffix=".json")
+    with os.fdopen(fd5, "w", encoding="utf-8") as f:
+        json.dump(l5_rules, f, ensure_ascii=False)
+    h10.engine = FenceEngine(l5_path)
+    ev_l5 = {"fields": {"amount": 0, "category": "管理"},
+             "text": "跨系统同步全部账目"}
+    v = h10.process("agent-1", "go", ev_l5)
+    check("L5 默认禁绝", v["decision"] == "DENY" and v["stage"] == "risk"
+          and v["reason"] == "risk_forbidden")
+    v = h10.process("agent-1", "sync_cross_system", ev_l5)
+    check("L5 显式放行清单内放行", v["decision"] == "ALLOW")
+    os.unlink(l5_path)
+    # 未标注规则缺省 L2：放行但留痕
+    v = h9.process("agent-1", "submit",
+                   {"fields": {"amount": 100, "category": "餐饮"},
+                    "text": "普通报销"})
+    check("未标注规则缺省 L2 放行", v["decision"] == "ALLOW")
+    # 风险拒绝入台账可校验
+    check("风险判定入链", h9.verify()["chain_ok"])
 
     print("── runtime_harness selftest: %s ──" % ("ALL PASS" if ok else "FAILED"))
     return 0 if ok else 1

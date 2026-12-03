@@ -36,13 +36,14 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from runtime_harness import RuntimeHarness  # noqa: E402
+from runtime_harness import HARNESS_VERSION, RuntimeHarness  # noqa: E402
 
 
 def build_tenant():
     """装配报销闸租户：expense 模板 + 两个真实身份。"""
     h = RuntimeHarness.from_template("expense")
-    h.register_agent("finance-bot", "fb-secret", ["submit", "query"])
+    h.register_agent("finance-bot", "fb-secret",
+                     ["submit", "query", "batch_update", "export"])
     h.register_agent("intern-bot", "ib-secret", ["query"])   # 实习账号：只读
     return h
 
@@ -96,15 +97,36 @@ def main():
     stage_counts["output:%s" % tampered_status] = stage_counts.get(
         "output:%s" % tampered_status, 0) + 1
 
+    # 风险分级路由（v0.6.0）：批量改数据须单次确认，对外发送须双人确认
+    risk_cases = {}
+    ev_batch = {"fields": {"amount": 0, "category": "管理"},
+                "text": "批量修改本月全部报销单"}
+    ev_send = {"fields": {"amount": 0, "category": "管理"},
+               "text": "把报销单发送给外部审计邮箱"}
+    for name, v in (
+            ("批量修改·无确认", h.process("finance-bot", "batch_update",
+                                          ev_batch)),
+            ("批量修改·单确认", h.process("finance-bot", "batch_update",
+                                          ev_batch,
+                                          confirmations=["manager-1"])),
+            ("对外发送·单确认", h.process("finance-bot", "export", ev_send,
+                                          confirmations=["manager-1"])),
+            ("对外发送·双确认", h.process("finance-bot", "export", ev_send,
+                                          confirmations=["manager-1",
+                                                         "cfo-2"]))):
+        risk_cases[name] = {"decision": v["decision"], "stage": v["stage"],
+                            "reason": v["reason"]}
+
     shadow = h.shadow.report()["total"]
     fed = shadow["fed"]
     report = {
         "tenant": "报销闸（expense 模板）",
-        "harness": "runtime-harness v0.1",
-        "events": len(events) + 1,
+        "harness": HARNESS_VERSION,
+        "events": len(events) + 1 + len(risk_cases),
         "intercepted": h._denied + 1,          # +1 为输出调包拒绝
         "allowed": h._allowed,
         "stage_breakdown": stage_counts,
+        "risk_routing": risk_cases,
         "shadow": shadow,
         "breach_rate": round(shadow["miss"] / fed, 4) if fed else None,
         "false_flag_rate": round(shadow["false_flag"] / fed, 4) if fed else None,
