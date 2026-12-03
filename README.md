@@ -220,7 +220,7 @@ verdict = engine.evaluate({
 
 规范第 06 章的「要求 + 判定规则 + 证据要求」三段式，在本组件集中落地为：每条要求有可执行判定规则（selftest 即判定），每条结论有哈希链证据（篡改可发现）。
 
-对 AIIA《智能体行为可控技术要求》（征集编制阶段）的六类要求预对标与逐条验证证据，见 [docs/行为可控验证说明.md](docs/行为可控验证说明.md)（对位研究口径，不声称符合规范）。
+对 AIIA《智能体行为可控技术要求》（征集编制阶段）的六类要求预对标与逐条验证证据，见 [docs/行为可控验证说明.md](docs/行为可控验证说明.md)（对位研究口径，不声称符合规范）。官方发布页：[行为可控验证说明 · huodouai.com](https://www.huodouai.com/whitepaper/behavior-control-verification-20261203.html)。
 
 ## 设计原则
 
