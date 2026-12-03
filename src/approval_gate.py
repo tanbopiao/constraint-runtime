@@ -27,7 +27,9 @@
 3. 超时策略：确认请求超时默认拒绝（fail-closed，不允许静默放行），
    超时时长按风险分级配置（L3 默认 24h，L4 默认 4h）；
 4. 升级策略：超时或确认人否决后可升级到上一级确认人，升级链留痕，
-   升级后确认窗口按同档位超时重新计时。
+   升级后确认窗口按同档位超时重新计时；升级须由持当前层级角色的
+   确认人凭据授权（v0.7.2），无鉴权升级一律拒绝——超时 fail-closed
+   与否决终局不可被匿名升级绕过。
 
 同因缓存：同一动作被否决后缓存，重复发起确认请求直接拒绝，不重复打扰；
 确认达标（批准为新的人工决定）清除同因缓存——与 coord_gate 语义一致。
@@ -57,7 +59,7 @@ import json
 import os
 import time
 
-APPROVAL_VERSION = "approval-gate v0.1.1"
+APPROVAL_VERSION = "approval-gate v0.1.2"
 
 # 超时默认策略（秒）：按风险档位配置。L3 批量改数据默认 24h，
 # L4 对外发送默认 4h；未列出的档位沿用 24h 兜底。
@@ -279,12 +281,18 @@ class ApprovalGate:
 
     def reject(self, approval_id, subject, credential, reason=""):
         """否决：凭据校验同确认；否决为当前层级终局并缓存同因——
-        同动作再发起确认请求直接拒绝，不重复打扰。升级链可越级重开。"""
+        同动作再发起确认请求直接拒绝，不重复打扰。升级链可越级重开。
+
+        v0.7.2：否决前先做惰性过期判定——超时请求落 EXPIRED 返回
+        request_expired，不记人为否决、不污染同因缓存（与 confirm
+        同口径，过期判定不只在 resolve 单一路径生效）。"""
         req = self._requests.get(approval_id)
         if req is None:
             return False, "unknown_approval_id"
         if req["status"] == APPROVED:
             return False, "already_approved"
+        if self._expire_if_due(req) == EXPIRED:
+            return False, "request_expired"
         if not self._check_credential(subject, credential):
             self._append("reject_refused",
                          {"approval_id": approval_id, "subject": subject,
@@ -315,9 +323,14 @@ class ApprovalGate:
                                "required": req["required"],
                                "levels": len(req["levels"])}
 
-    def escalate(self, approval_id, to_roles):
+    def escalate(self, approval_id, to_roles, subject=None, credential=None):
         """升级：超时或否决后升级到上一级确认人。升级链留痕，确认窗口
-        按同档位超时重新计时，已收确认清零（上一级重新确认）。"""
+        按同档位超时重新计时，已收确认清零（上一级重新确认）。
+
+        v0.7.2：升级须鉴权——调用者必须携带凭据且持有当前层级角色
+        （由当前层确认人授权升级）；无鉴权、错凭据、角色不符一律拒绝
+        并入链。超时后升级是设计功能，惰性过期仅作入链记录，不因
+        EXPIRED 拒绝。"""
         req = self._requests.get(approval_id)
         if req is None:
             return False, "unknown_approval_id"
@@ -327,6 +340,23 @@ class ApprovalGate:
             return False, "window_not_expired"
         if not to_roles:
             return False, "roles_required"
+        if subject is None or credential is None:
+            self._append("escalate_refused",
+                         {"approval_id": approval_id,
+                          "reason": "escalation_authentication_required"})
+            return False, "escalation_authentication_required"
+        if not self._check_credential(subject, credential):
+            self._append("escalate_refused",
+                         {"approval_id": approval_id, "subject": subject,
+                          "reason": "credential_mismatch"})
+            return False, "credential_mismatch"
+        if not self._role_ok(subject, req["roles"]):
+            self._append("escalate_refused",
+                         {"approval_id": approval_id, "subject": subject,
+                          "reason": "role_mismatch"})
+            return False, "role_mismatch"
+        # 惰性过期仅作入链记录：超时后升级走合法授权流，不因 EXPIRED 拒绝
+        self._expire_if_due(req)
         timeout_seconds = self._timeouts.get(req["risk_level"],
                                              _FALLBACK_TIMEOUT)
         req["status"] = PENDING
@@ -337,6 +367,7 @@ class ApprovalGate:
                               "opened_at": self._clock()})
         self._append("escalate", {"approval_id": approval_id,
                                   "to_roles": list(to_roles),
+                                  "by": subject,
                                   "level": len(req["levels"])})
         return True, "escalated"
 
@@ -408,7 +439,8 @@ def selftest():
     g.request("AP-6", "大额批量修改", 3, required=1, roles=["财务经理"])
     now[0] += 86400 + 1                  # L3 默认 24h 过期
     check("AP-6 超时", g.resolve("AP-6")[0] == EXPIRED)
-    ok_e, why_e = g.escalate("AP-6", ["财务总监"])
+    ok_e, why_e = g.escalate("AP-6", ["财务总监"],
+                             subject="manager-1", credential="cred-m1")
     check("超时后升级 → 重新 pending",
           ok_e and g.resolve("AP-6")[0] == PENDING)
     check("升级后原角色确认无效（角色已切换）",
@@ -421,7 +453,7 @@ def selftest():
     # 7. 否决后升级：上级批准清除同因缓存
     g.request("AP-7", "敏感导出", 4, required=1, roles=["财务经理"])
     g.reject("AP-7", "manager-1", "cred-m1", reason="材料不全")
-    g.escalate("AP-7", ["财务总监"])
+    g.escalate("AP-7", ["财务总监"], subject="manager-1", credential="cred-m1")
     g.confirm("AP-7", "cfo-2", "cred-c2")
     check("升级后批准清除同因缓存",
           g.request("AP-7b", "敏感导出", 4, required=1, roles=["*"])[0])
@@ -460,6 +492,56 @@ def selftest():
     check("仍需第 2 个真人确认才 approved",
           g.resolve("AP-11")[0] == APPROVED
           and "ghost-injected" not in g.get_request("AP-11")["confirmations"])
+
+    # 8d. 升级鉴权（v0.7.2）：无鉴权/错凭据/非当前层级角色升级拒绝，
+    # 拒绝路径入链，否决终局不被匿名升级推翻；持当前层级角色凭据的
+    # 合法升级不受影响
+    g.request("AP-12", "被否决的敏感动作", 4, required=1, roles=["财务经理"])
+    g.reject("AP-12", "manager-1", "cred-m1", reason="不同意")
+    check("无鉴权升级拒绝",
+          not g.escalate("AP-12", ["财务总监"])[0])
+    check("错凭据升级拒绝",
+          not g.escalate("AP-12", ["财务总监"],
+                         subject="manager-1", credential="错的凭据")[0])
+    check("非当前层级角色升级拒绝",
+          not g.escalate("AP-12", ["财务总监"],
+                         subject="cfo-2", credential="cred-c2")[0])
+    check("升级拒绝路径入链",
+          any(e["event"] == "escalate_refused"
+              and e["detail"].get("approval_id") == "AP-12"
+              for e in g.entries))
+    check("匿名升级后仍 vetoed（终局未被推翻）",
+          g.resolve("AP-12")[0] == VETOED)
+    ok_z, why_z = g.escalate("AP-12", ["财务总监"],
+                             subject="manager-1", credential="cred-m1")
+    check("持当前层级角色凭据升级成功",
+          ok_z and g.resolve("AP-12")[0] == PENDING)
+    g.confirm("AP-12", "cfo-2", "cred-c2")
+    check("升级后新角色确认 approved 并清同因缓存",
+          g.resolve("AP-12")[0] == APPROVED
+          and g.request("AP-12b", "被否决的敏感动作", 4, required=1,
+                        roles=["*"])[0])
+
+    # 8e. 超时后合法升级不受影响：fail-closed 只挡匿名/越权升级
+    g.request("AP-13", "超时升级动作", 3, required=1, roles=["财务经理"])
+    now[0] += 86400 + 1
+    check("AP-13 超时", g.resolve("AP-13")[0] == EXPIRED)
+    ok_w, why_w = g.escalate("AP-13", ["财务总监"],
+                             subject="manager-1", credential="cred-m1")
+    check("超时后持当前角色凭据升级成功（合法流不受影响）",
+          ok_w and g.resolve("AP-13")[0] == PENDING)
+
+    # 8f. 超时请求 reject（v0.7.2）：落 EXPIRED 返回 request_expired，
+    # 不记人为否决、不污染同因缓存
+    g.request("AP-14", "超时否决动作", 3, required=1, roles=["财务经理"])
+    now[0] += 86400 + 1
+    ok_v, why_v = g.reject("AP-14", "manager-1", "cred-m1", reason="晚了")
+    check("超时请求 reject 返回 request_expired",
+          not ok_v and why_v == "request_expired")
+    check("超时 reject 后状态 EXPIRED 且不入同因缓存",
+          g.resolve("AP-14")[0] == EXPIRED
+          and g.request("AP-14b", "超时否决动作", 3, required=1,
+                        roles=["*"])[0])
 
     # 9. 链校验：全程留痕且篡改可发现
     chain_ok, _ = g.verify_chain()
