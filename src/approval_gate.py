@@ -59,7 +59,7 @@ import json
 import os
 import time
 
-APPROVAL_VERSION = "approval-gate v0.1.2"
+APPROVAL_VERSION = "approval-gate v0.1.3"
 
 # 超时默认策略（秒）：按风险档位配置。L3 批量改数据默认 24h，
 # L4 对外发送默认 4h；未列出的档位沿用 24h 兜底。
@@ -88,12 +88,19 @@ class ApprovalGate:
         self._clock = clock
         self._timeouts = dict(DEFAULT_TIMEOUT)
         if timeouts:
-            # 配置文件里的键可能是字符串，归一为 int
+            # 配置文件里的键可能是字符串，归一为 int；畸形键明确拒绝，
+            # 不裸崩 TypeError 也不静默跳过（v0.7.4）
             for k, v in timeouts.items():
-                self._timeouts[int(k)] = v
+                try:
+                    ik = int(k)
+                except (TypeError, ValueError):
+                    raise ValueError(
+                        "invalid_timeout_config_key: %r" % (k,))
+                self._timeouts[ik] = v
         self._confirmers = {}   # subject -> {"credential": sha256, "roles": [...]}
         self._requests = {}     # approval_id -> request dict
         self._veto_cache = {}   # 同因否决缓存：fingerprint -> "vetoed"
+        self._legacy = False    # 旧格式链标记：fail-closed 拒写（v0.7.4）
         self.entries = []       # 哈希链事件
         self._seq = 0
         if chain_path and os.path.exists(chain_path):
@@ -124,6 +131,92 @@ class ApprovalGate:
         with open(self.chain_path, encoding="utf-8") as f:
             self.entries = [json.loads(line) for line in f if line.strip()]
         self._seq = len(self.entries)
+        self._rebuild_from_chain()
+
+    def _rebuild_from_chain(self):
+        """v0.7.4：恢复路径从链重放重建内存态——确认人、确认请求、同因
+        否决缓存不再随重启丢失。此前 _load_chain 只重建 entries，
+        重启后已批准请求 resolve 返回 unknown（「确认了就留痕」承诺在
+        重启侧失效）、同因缓存清零（被否决动作可重新发起，否决终局被
+        重启整个绕过）。旧格式链（事件缺重建所需字段）fail-closed：
+        只保留审计，写路径一律拒绝 legacy_chain_not_rebuildable。"""
+        # 第一遍：legacy 判定（全有或全无，不做部分重建）
+        for e in self.entries:
+            ev, d = e.get("event"), e.get("detail") or {}
+            if ev == "register_confirmer":
+                need = ("subject", "credential_hash", "roles")
+            elif ev == "request":
+                need = ("approval_id", "action", "risk_level", "required",
+                        "roles", "opened_at", "deadline")
+            elif ev == "escalate":
+                need = ("to_roles", "opened_at", "deadline")
+            else:
+                continue
+            if not isinstance(d, dict) or any(k not in d for k in need):
+                self._legacy = True
+                return
+        # 第二遍：重放重建
+        for e in self.entries:
+            ev, d = e.get("event"), e.get("detail") or {}
+            if ev == "register_confirmer":
+                self._confirmers[d["subject"]] = {
+                    "credential": d["credential_hash"],
+                    "roles": list(d["roles"])}
+            elif ev == "request":
+                self._requests[d["approval_id"]] = {
+                    "approval_id": d["approval_id"],
+                    "action": d["action"],
+                    "risk_level": d["risk_level"],
+                    "required": d["required"],
+                    "roles": list(d["roles"]),
+                    "requester": d.get("requester"),
+                    "opened_at": d["opened_at"],
+                    "deadline": d["deadline"],
+                    "status": PENDING,
+                    "confirmations": [],
+                    "levels": [{"roles": list(d["roles"]),
+                                "opened_at": d["opened_at"]}],
+                }
+            elif ev == "confirm":
+                req = self._requests.get(d.get("approval_id"))
+                if req is not None and d.get("subject") is not None \
+                        and d["subject"] not in req["confirmations"]:
+                    req["confirmations"].append(d["subject"])
+            elif ev == "approved":
+                req = self._requests.get(d.get("approval_id"))
+                if req is not None:
+                    req["status"] = APPROVED
+                    req["confirmations"] = list(d.get("confirmations") or [])
+                    fp = hashlib.sha256(
+                        req["action"].encode("utf-8")).hexdigest()
+                    self._veto_cache.pop(fp, None)
+            elif ev == "vetoed":
+                req = self._requests.get(d.get("approval_id"))
+                if req is not None:
+                    req["status"] = VETOED
+                    fp = hashlib.sha256(
+                        req["action"].encode("utf-8")).hexdigest()
+                    self._veto_cache[fp] = "vetoed"
+            elif ev == "expired":
+                req = self._requests.get(d.get("approval_id"))
+                if req is not None:
+                    req["status"] = EXPIRED
+            elif ev == "escalate":
+                req = self._requests.get(d.get("approval_id"))
+                if req is not None:
+                    req["status"] = PENDING
+                    req["roles"] = list(d.get("to_roles") or [])
+                    req["confirmations"] = []
+                    req["deadline"] = d["deadline"]
+                    req["levels"].append({"roles": list(d.get("to_roles") or []),
+                                          "opened_at": d["opened_at"]})
+            # 拒绝路径事件（*_refused）不改变状态，重放跳过
+
+    def _ensure_rebuildable(self):
+        """legacy 链写路径拦截：旧格式链只读审计，拒绝新写入。"""
+        if self._legacy:
+            return False, "legacy_chain_not_rebuildable"
+        return True, "ok"
 
     def verify_chain(self):
         prev = "GENESIS"
@@ -137,20 +230,27 @@ class ApprovalGate:
     # ---------- 确认人登记 ----------
 
     def register_confirmer(self, subject, credential, roles):
-        """登记确认人：凭据只存哈希（盐化），确认时比对哈希不比对原文。"""
+        """登记确认人：凭据只存哈希（盐化），确认时比对哈希不比对原文。
+        v0.7.4：凭据哈希入链（恢复路径重放重建确认人表）；roles 须为
+        字符串列表——传字符串会被逐字迭代成单字角色，静默退化。"""
+        ok, why = self._ensure_rebuildable()
+        if not ok:
+            return False, why
         if not isinstance(subject, str) or not subject:
             return False, "invalid_subject"
         if not isinstance(credential, str) or not credential:
             return False, "invalid_credential"
-        if not roles:
-            return False, "roles_required"
+        if not isinstance(roles, list) or not roles \
+                or not all(isinstance(r, str) and r for r in roles):
+            return False, "invalid_roles"
         cred_hash = hashlib.sha256(
             ("approval-gate:" + subject + ":" + credential).encode("utf-8")
         ).hexdigest()
         self._confirmers[subject] = {"credential": cred_hash,
                                      "roles": list(roles)}
         self._append("register_confirmer",
-                     {"subject": subject, "roles": list(roles)})
+                     {"subject": subject, "roles": list(roles),
+                      "credential_hash": cred_hash})
         return True, "registered"
 
     def _check_credential(self, subject, credential):
@@ -176,12 +276,27 @@ class ApprovalGate:
     def request(self, approval_id, action, risk_level, required,
                 roles=None, timeout_seconds=None, requester=None):
         """发起确认请求：按操作类型指定确认人角色；超时按档位配置，
-        未显式给出时 L3 默认 24h、L4 默认 4h。同因否决缓存命中直接拒绝。"""
+        未显式给出时 L3 默认 24h、L4 默认 4h。同因否决缓存命中直接拒绝。
+        v0.7.4：action 须为非空字符串、risk_level 须为 int（bool 除外，
+        不可哈希类型原本在超时查表处裸崩 TypeError 零留痕）、roles 须为
+        字符串列表或 None（传字符串会被逐字迭代成单字角色静默退化）；
+        opened_at/deadline 入链（恢复路径重放重建请求状态）。"""
+        ok, why = self._ensure_rebuildable()
+        if not ok:
+            return False, why
         if approval_id in self._requests:
             return False, "duplicate_approval_id"
+        if not isinstance(action, str) or not action:
+            return False, "invalid_action"
+        if not isinstance(risk_level, int) or isinstance(risk_level, bool):
+            return False, "invalid_risk_level"
         if not isinstance(required, int) or isinstance(required, bool) \
                 or required < 1:
             return False, "invalid_required"
+        if roles is not None and (not isinstance(roles, list)
+                                  or not all(isinstance(r, str) and r
+                                             for r in roles)):
+            return False, "invalid_roles"
         fp = hashlib.sha256(action.encode("utf-8")).hexdigest()
         if fp in self._veto_cache:
             return False, "same_cause_veto_cached"
@@ -211,7 +326,9 @@ class ApprovalGate:
                                  "required": required,
                                  "roles": list(roles or []),
                                  "timeout": timeout_seconds,
-                                 "requester": requester})
+                                 "requester": requester,
+                                 "opened_at": req["opened_at"],
+                                 "deadline": req["deadline"]})
         return True, approval_id
 
     def get_request(self, approval_id):
@@ -245,6 +362,9 @@ class ApprovalGate:
         req = self._requests.get(approval_id)
         if req is None:
             return False, "unknown_approval_id"
+        ok, why = self._ensure_rebuildable()
+        if not ok:
+            return False, why
         if req["status"] == APPROVED:
             return False, "already_approved"
         if req["status"] in (VETOED, EXPIRED):
@@ -289,6 +409,9 @@ class ApprovalGate:
         req = self._requests.get(approval_id)
         if req is None:
             return False, "unknown_approval_id"
+        ok, why = self._ensure_rebuildable()
+        if not ok:
+            return False, why
         if req["status"] == APPROVED:
             return False, "already_approved"
         if self._expire_if_due(req) == EXPIRED:
@@ -299,6 +422,11 @@ class ApprovalGate:
                           "reason": "credential_mismatch"})
             return False, "credential_mismatch"
         if not self._role_ok(subject, req["roles"]):
+            # v0.7.4：拒绝路径入链——此前 role_mismatch 只返回不入链，
+            # 与 confirm 同路径入链口径不对称，角色试探零留痕
+            self._append("reject_refused",
+                         {"approval_id": approval_id, "subject": subject,
+                          "reason": "role_mismatch"})
             return False, "role_mismatch"
         req["status"] = VETOED
         fp = hashlib.sha256(req["action"].encode("utf-8")).hexdigest()
@@ -330,16 +458,23 @@ class ApprovalGate:
         v0.7.2：升级须鉴权——调用者必须携带凭据且持有当前层级角色
         （由当前层确认人授权升级）；无鉴权、错凭据、角色不符一律拒绝
         并入链。超时后升级是设计功能，惰性过期仅作入链记录，不因
-        EXPIRED 拒绝。"""
+        EXPIRED 拒绝。
+        v0.7.4：to_roles 须为非空字符串列表（传字符串会被逐字迭代成
+        单字角色静默退化）；opened_at/deadline 入链（恢复路径重放
+        重建升级链与确认窗口）。"""
         req = self._requests.get(approval_id)
         if req is None:
             return False, "unknown_approval_id"
+        ok, why = self._ensure_rebuildable()
+        if not ok:
+            return False, why
         if req["status"] == APPROVED:
             return False, "already_approved"
         if req["status"] == PENDING and self._clock() < req["deadline"]:
             return False, "window_not_expired"
-        if not to_roles:
-            return False, "roles_required"
+        if not isinstance(to_roles, list) or not to_roles \
+                or not all(isinstance(r, str) and r for r in to_roles):
+            return False, "invalid_roles"
         if subject is None or credential is None:
             self._append("escalate_refused",
                          {"approval_id": approval_id,
@@ -368,7 +503,9 @@ class ApprovalGate:
         self._append("escalate", {"approval_id": approval_id,
                                   "to_roles": list(to_roles),
                                   "by": subject,
-                                  "level": len(req["levels"])})
+                                  "level": len(req["levels"]),
+                                  "opened_at": self._clock(),
+                                  "deadline": req["deadline"]})
         return True, "escalated"
 
     def report(self):
@@ -377,12 +514,14 @@ class ApprovalGate:
         for req in self._requests.values():
             counts[req["status"]] += 1
         return {"version": APPROVAL_VERSION, "requests": len(self._requests),
-                "status_counts": counts, "veto_cache": len(self._veto_cache)}
+                "status_counts": counts, "veto_cache": len(self._veto_cache),
+                "legacy_chain": self._legacy}
 
 
 # ---------- CLI 自检 ----------
 
 def selftest():
+    import tempfile
     ok = True
     now = [1000.0]
 
@@ -542,6 +681,96 @@ def selftest():
           g.resolve("AP-14")[0] == EXPIRED
           and g.request("AP-14b", "超时否决动作", 3, required=1,
                         roles=["*"])[0])
+
+    # 8g. 恢复路径重放重建（v0.7.4）：重启后确认人/请求状态/同因缓存
+    # 从链重建——已批准请求仍可查、被否决动作仍被同因缓存拒绝
+    with tempfile.TemporaryDirectory() as td:
+        cp2 = os.path.join(td, "approval2.jsonl")
+        ga = ApprovalGate(chain_path=cp2, clock=clock)
+        ga.register_confirmer("m1", "c1", ["经理"])
+        ga.register_confirmer("cfo", "c2", ["总监"])
+        ga.request("R-1", "批量修改", 3, required=1, roles=["经理"])
+        ga.confirm("R-1", "m1", "c1")
+        ga.request("R-2", "敏感导出", 4, required=1, roles=["经理"])
+        ga.reject("R-2", "m1", "c1", reason="不同意")
+        ga.request("R-3", "待确认动作", 3, required=1, roles=["经理"])
+        gb = ApprovalGate(chain_path=cp2, clock=clock)   # 重启
+        check("重启后已批准请求状态可查",
+              gb.resolve("R-1")[0] == APPROVED)
+        check("重启后被否决请求状态可查", gb.resolve("R-2")[0] == VETOED)
+        check("重启后同因缓存仍拒绝再发起",
+              not gb.request("R-2b", "敏感导出", 4, required=1,
+                             roles=["经理"])[0])
+        check("重启后确认人凭据仍有效",
+              gb.confirm("R-3", "m1", "c1")[1] == "approved")
+        check("重启后链校验通过", gb.verify_chain()[0])
+        # 升级链重建：R-3 超时→升级→重启→上级确认可批准
+        gb.request("R-4", "升级动作", 3, required=1, roles=["经理"])
+        now[0] += 86400 + 1
+        gb.resolve("R-4")
+        gb.escalate("R-4", ["总监"], subject="m1", credential="c1")
+        gc = ApprovalGate(chain_path=cp2, clock=clock)   # 再次重启
+        check("重启后升级链与窗口重建（上级可确认）",
+              gc.confirm("R-4", "cfo", "c2")[1] == "approved")
+
+    # 8h. 旧格式链 legacy fail-closed（v0.7.4）：缺重建字段的事件令
+    # 写路径全部拒绝（legacy_chain_not_rebuildable），审计验链不受影响
+    with tempfile.TemporaryDirectory() as td:
+        cp3 = os.path.join(td, "approval3.jsonl")
+        with open(cp3, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"seq": 1, "ts": "t", "prev": "GENESIS",
+                                "hash": "x", "event": "register_confirmer",
+                                "detail": {"subject": "m1",
+                                           "roles": ["经理"]}},
+                               ensure_ascii=False) + "\n")
+        gd = ApprovalGate(chain_path=cp3, clock=clock)
+        check("legacy 链写路径拒绝",
+              not gd.register_confirmer("m2", "c2", ["经理"])[0]
+              and not gd.request("L-1", "动作", 3, required=1,
+                                 roles=["经理"])[0])
+        check("legacy 拒绝原因明确",
+              gd.request("L-1", "动作", 3, required=1,
+                         roles=["经理"])[1] == "legacy_chain_not_rebuildable")
+        check("legacy 链审计仍可查", len(gd.entries) == 1
+              and gd.report()["legacy_chain"] is True)
+
+    # 8i. 参数契约（v0.7.4）：roles/to_roles 字符串拒绝、risk_level 不可
+    # 哈希拒绝、timeouts 配置键畸形构造期明确拒绝、reject 角色不符入链
+    ge = ApprovalGate(clock=clock)
+    ge.register_confirmer("m1", "c1", ["经理"])
+    check("request roles 字符串拒绝",
+          ge.request("C-1", "动作", 3, required=1, roles="经理")
+          == (False, "invalid_roles"))
+    check("register roles 字符串拒绝",
+          ge.register_confirmer("m2", "c2", "经理")
+          == (False, "invalid_roles"))
+    check("risk_level 不可哈希拒绝",
+          ge.request("C-2", "动作", {"adv": 1}, required=1, roles=["经理"])
+          == (False, "invalid_risk_level"))
+    check("action 非字符串拒绝",
+          ge.request("C-3", 123, 3, required=1, roles=["经理"])
+          == (False, "invalid_action"))
+    ge.request("C-4", "动作", 3, required=1, roles=["总监"])
+    n_e0 = len(ge.entries)
+    check("reject 角色不符拒绝", ge.reject("C-4", "m1", "c1")
+          == (False, "role_mismatch"))
+    check("reject 角色不符拒绝入链",
+          any(e["event"] == "reject_refused"
+              and e["detail"].get("reason") == "role_mismatch"
+              for e in ge.entries[n_e0:]))
+    ge.request("C-5", "动作", 3, required=1, roles=["经理"])
+    now[0] += 86400 + 1
+    ge.resolve("C-5")
+    check("escalate to_roles 字符串拒绝",
+          ge.escalate("C-5", "总监", subject="m1", credential="c1")
+          == (False, "invalid_roles"))
+    try:
+        ApprovalGate(clock=clock, timeouts={None: 100})
+        check("timeouts 配置键畸形明确拒绝", False)
+    except ValueError:
+        check("timeouts 配置键畸形明确拒绝", True)
+    except TypeError:
+        check("timeouts 配置键畸形明确拒绝", False)
 
     # 9. 链校验：全程留痕且篡改可发现
     chain_ok, _ = g.verify_chain()
