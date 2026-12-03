@@ -58,6 +58,7 @@ CLI 自检：
 
 import hashlib
 import json
+import math
 import os
 import time
 
@@ -139,6 +140,9 @@ class CoordGate:
         hint 标记，不阻塞写入、不改旧条目（6.10 预检三不）。"""
         if tier not in self.TIER_RANK:
             return None, "unknown_tier"
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) \
+                or not math.isfinite(confidence) or not (0.0 <= confidence <= 1.0):
+            return None, "invalid_confidence"
         mid = "m%d" % (len(self.mids) + 1)
         entry = {"mid": mid, "group": group_id, "subject": subject,
                  "predicate": predicate, "value": value,
@@ -261,31 +265,43 @@ class CoordGate:
 
     def _arbitrate_auto(self, a, b, arbiter_id):
         """自动仲裁：置信差达阈才动手；低层证据不得取代高层（3.4）；
-        superseded 保留不删（3.1）。"""
+        superseded 保留不删（3.1）。置信度非有限值（历史链或内存篡改）
+        一律拒绝，NaN 与任何阈值比较恒 False 不得放行。"""
+        if not (math.isfinite(a["confidence"]) and math.isfinite(b["confidence"])):
+            return None, "invalid_confidence"
         gap = abs(a["confidence"] - b["confidence"])
         if gap < self.auto_gap:
             return None, "confidence_gap_below_threshold_use_pending"
         hi, lo = (a, b) if a["confidence"] > b["confidence"] else (b, a)
         if self.TIER_RANK[lo["tier"]] > self.TIER_RANK[hi["tier"]]:
             return None, "tier_priority_blocks_supersede"  # 3.4 兜底序
+        before = [a["status"], b["status"]]                # 改前快照，回执作证
         lo["status"] = self.SUPERSEDED                     # 保留不删
         receipt = {"strategy": "auto", "superseded": lo["mid"],
                    "kept": hi["mid"], "gap": round(gap, 4),
                    "arbiter": arbiter_id,
-                   "before": [a["status"], b["status"]],
+                   "before": before,
                    "after": [a["status"], b["status"]]}
         self._append("arbitrate", receipt)
         return receipt, "superseded"
 
     def _arbitrate_federal(self, a, b, votes, arbiter_id):
-        """联邦共识：节点加权投票，权重记录在案（4.3），不静默调整。"""
+        """联邦共识：节点加权投票，权重记录在案（4.3），不静默调整。
+        权重须为非负有限值：负权重可压过正票翻转结果，NaN/inf 使
+        max 判定失真，一律拒绝。"""
         if not votes:
             return None, "votes_required"
         tally = {}
         for mid, weight in votes.items():
             if mid not in (a["mid"], b["mid"]):
                 return None, "vote_for_unknown_mid"
-            tally[mid] = tally.get(mid, 0.0) + float(weight)
+            try:
+                w = float(weight)
+            except (TypeError, ValueError):
+                return None, "invalid_weight"
+            if not math.isfinite(w) or w < 0:
+                return None, "invalid_weight"
+            tally[mid] = tally.get(mid, 0.0) + w
         winner = max(tally, key=tally.get)
         loser = b["mid"] if winner == a["mid"] else a["mid"]
         self.mids[loser]["status"] = self.SUPERSEDED       # 保留不删
@@ -504,6 +520,32 @@ def selftest():
     g2.entries[3]["detail"]["tampered"] = True
     ok, info = g2.verify_chain()
     check("chain_tamper_detected", not ok and "broken_at_seq" in info)
+
+    # 16. 置信度/投票权重校验：NaN 哨兵不得绕过仲裁阈值（0.5.6 回归）
+    n1, r1 = g2.write("g", "s9", "p", "x", float("nan"), "trusted_tool", "x1")
+    check("nan_confidence_write_rejected",
+          n1 is None and r1 == "invalid_confidence")
+    n2, _ = g2.write("g", "s9", "p", "x", 0.9, "trusted_tool", "x1")
+    n3, _ = g2.write("g", "s9", "p", "y", 0.5, "trusted_tool", "x2")
+    g2.mids[n3]["confidence"] = float("nan")   # 模拟历史链/内存篡改
+    rc, why = g2.arbitrate(n2, n3, "auto", "arb-1")
+    check("nan_confidence_arbitrate_refused",
+          rc is None and why == "invalid_confidence")
+    check("nan_arbitrate_no_supersede",
+          g2.mids[n2]["status"] == "active" and g2.mids[n3]["status"] == "active")
+    f1, _ = g2.write("g", "s10", "p", "x", 0.9, "trusted_tool", "x1")
+    f2, _ = g2.write("g", "s10", "p", "y", 0.5, "trusted_tool", "x2")
+    rc, why = g2.arbitrate(f1, f2, "federal", "arb-1", votes={f1: 0.7, f2: -5.0})
+    check("federal_negative_weight_refused",
+          rc is None and why == "invalid_weight")
+    rc, why = g2.arbitrate(f1, f2, "federal", "arb-1",
+                           votes={f1: 0.7, f2: float("inf")})
+    check("federal_nonfinite_weight_refused",
+          rc is None and why == "invalid_weight")
+    rc, why = g2.arbitrate(f1, f2, "auto", "arb-1")
+    check("auto_receipt_before_precedes_mutation",
+          why == "superseded" and rc["before"] == ["active", "active"]
+          and rc["after"] == ["active", "superseded"])
 
     # 汇总
     passed = sum(1 for _, c in results if c)
