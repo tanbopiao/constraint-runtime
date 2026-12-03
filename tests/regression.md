@@ -34,3 +34,5 @@
 - 发布前全量 selftest 必须全绿；红一条即停发；
 - 本文件与提交记录互为证据：每条用例能对应到修复提交。
 | 2026-12-03 | AIIA 行为可控预对标缺口 #1（风险分级管控）：管控为白名单二元制，无风险等级维度（改规则可标五档风险、带档规则只定档不拦截、编排层按档位路由管控强度——L3 单确认/L4 双确认/L5 默认禁绝＋显式放行清单，确认不足 fail-closed，0.6.0） | src/fence_rule_engine.py selftest 风险组、src/runtime_harness.py selftest 第 15 组、examples/tenant_expense.py risk_routing | L3 无确认拒绝／单确认放行／L4 单确认拒绝／双确认放行（重复去重）／L5 默认禁绝／清单内放行／未标注缺省 L2／风险档乱标装配即拒／风险判定入链 |
+| 2026-12-03 | 确认闸超时防线只在 resolve 单一路径生效：EXPIRED 仅在 resolve() 惰性落账，编排层不调 resolve 直接 confirm 时过 deadline 请求照样 approved，「超时默认拒绝」在确认主路径 fail-open（改抽 _expire_if_due 共用，confirm 前先过期判定拒绝 request_expired，0.7.1） | src/approval_gate.py selftest 第 8b 组 | 超时后直接 confirm 拒绝（request_expired）／状态 EXPIRED 且过期事件入链 |
+| 2026-12-03 | 确认闸 get_request 浅拷贝泄漏可变引用：dict(req) 不拷贝 confirmations/levels 列表，读取口可原地注入假确认，required=2 注入 1 条假确认后 1 个真人确认即 approved，台账只记合法事件、验链全绿零痕迹（改 copy.deepcopy 返回，0.7.1） | src/approval_gate.py selftest 第 8c 组 | 注入假确认后 1 个真人确认不达标／仍需第 2 个真人确认才 approved 且注入项不入内部状态 |

@@ -52,11 +52,12 @@ CLI 自检：
 
 import hashlib
 import hmac
+import copy
 import json
 import os
 import time
 
-APPROVAL_VERSION = "approval-gate v0.1"
+APPROVAL_VERSION = "approval-gate v0.1.1"
 
 # 超时默认策略（秒）：按风险档位配置。L3 批量改数据默认 24h，
 # L4 对外发送默认 4h；未列出的档位沿用 24h 兜底。
@@ -212,13 +213,29 @@ class ApprovalGate:
         return True, approval_id
 
     def get_request(self, approval_id):
-        """读取请求当前状态（供编排层与调用方查询，不改变状态）。"""
+        """读取请求当前状态（供编排层与调用方查询，不改变状态）。
+
+        v0.7.1：深拷贝返回——dict() 浅拷贝会让 confirmations/levels 列表
+        按引用共享，读取口可原地注入假确认污染确认计数（required=2 注入
+        1 条假确认后 1 个真人确认即达标），且台账只记合法事件、验链全绿
+        零痕迹。"""
         req = self._requests.get(approval_id)
         if req is None:
             return None
-        return dict(req)
+        return copy.deepcopy(req)
 
     # ---------- 确认 / 否决 ----------
+
+    def _expire_if_due(self, req):
+        """惰性过期判定（v0.7.1 抽取共用）：pending 且已过截止时间即落
+        EXPIRED 并入链。confirm/reject/escalate/resolve 共用——过期判定
+        若只在 resolve 路径生效，编排层不调 resolve 直接 confirm 时超时
+        fail-closed 形同虚设（超时后确认照样批准）。"""
+        if req["status"] == PENDING and self._clock() >= req["deadline"]:
+            req["status"] = EXPIRED
+            self._append("expired", {"approval_id": req["approval_id"],
+                                     "deadline": req["deadline"]})
+        return req["status"]
 
     def confirm(self, approval_id, subject, credential):
         """确认：凭据必带且须匹配；确认人须持有请求指定角色；同一确认人
@@ -230,6 +247,10 @@ class ApprovalGate:
             return False, "already_approved"
         if req["status"] in (VETOED, EXPIRED):
             return False, "request_not_pending_use_escalate"
+        # v0.7.1：确认前先做惰性过期判定——超时请求不放行（fail-closed），
+        # 不依赖调用方先调 resolve
+        if self._expire_if_due(req) == EXPIRED:
+            return False, "request_expired"
         if not self._check_credential(subject, credential):
             self._append("confirm_refused",
                          {"approval_id": approval_id, "subject": subject,
@@ -413,6 +434,32 @@ def selftest():
           not g.request("AP-9", "x", 3, required=0, roles=["*"])[0])
     check("未知请求确认拒绝",
           not g.confirm("NOPE", "manager-1", "cred-m1")[0])
+
+    # 8b. 超时防线 confirm 路径（v0.7.1）：不调 resolve 直接 confirm，
+    # 过期请求同样拒绝（过期判定不能只在 resolve 单一路径生效）
+    g.request("AP-10", "超时直确认", 4, required=1, roles=["*"])
+    now[0] += 14400 + 1                  # L4 默认 4h 过期
+    ok_x, why_x = g.confirm("AP-10", "manager-1", "cred-m1")
+    check("超时后直接 confirm 拒绝（request_expired）",
+          not ok_x and why_x == "request_expired")
+    check("超时直确认后状态 EXPIRED 且过期事件入链",
+          g.resolve("AP-10")[0] == EXPIRED
+          and any(e["event"] == "expired"
+                  and e["detail"].get("approval_id") == "AP-10"
+                  for e in g.entries))
+
+    # 8c. get_request 深拷贝（v0.7.1）：读取口注入假确认不污染内部状态
+    g.request("AP-11", "双人确认动作", 3, required=2, roles=["*"])
+    ghost = g.get_request("AP-11")
+    ghost["confirmations"].append("ghost-injected")
+    ok_y, why_y = g.confirm("AP-11", "manager-1", "cred-m1")
+    check("注入假确认后 1 个真人确认不达标",
+          ok_y and why_y == "confirmed_pending"
+          and len(g.get_request("AP-11")["confirmations"]) == 1)
+    g.confirm("AP-11", "cfo-2", "cred-c2")
+    check("仍需第 2 个真人确认才 approved",
+          g.resolve("AP-11")[0] == APPROVED
+          and "ghost-injected" not in g.get_request("AP-11")["confirmations"])
 
     # 9. 链校验：全程留痕且篡改可发现
     chain_ok, _ = g.verify_chain()
