@@ -50,6 +50,7 @@ CLI 自检：
 import hashlib
 import json
 import os
+import tempfile
 import time
 
 
@@ -72,6 +73,7 @@ class EvalReplay:
         self.chain_path = chain_path
         self.entries = []
         self.cases = {}    # case_id -> {"in":hex,"out":hex,"cfg":hex,"evidence":hex|None}
+        self.legacy_ids = set()  # v0.7.3：旧格式链恢复时无法重建三元组的案例（fail-closed）
         if chain_path and os.path.exists(chain_path):
             self._load_chain()
 
@@ -99,6 +101,23 @@ class EvalReplay:
     def _load_chain(self):
         with open(self.chain_path, encoding="utf-8") as f:
             self.entries = [json.loads(line) for line in f if line.strip()]
+        # v0.7.3：恢复路径从链重放重建锚定态——旧版只重建 entries 不重建 cases，
+        # 重启后锚定查重失效（同 case 可重锚定换卷换答案）、复算能力归零。
+        # 新格式 record 事件携带三元组哈希可完整重建；旧格式（detail 无三元组）
+        # 无法重建，案例转入 legacy 集合 fail-closed：拒绝重锚定、拒绝复算与对账。
+        for e in self.entries:
+            d = e.get("detail", {})
+            if e.get("event") == "record":
+                cid = d.get("case")
+                if "in" in d and "out" in d and "cfg" in d:
+                    self.cases[cid] = {"in": d["in"], "out": d["out"],
+                                       "cfg": d["cfg"], "evidence": d.get("evidence")}
+                elif cid is not None:
+                    self.legacy_ids.add(cid)
+            elif e.get("event") == "attach_evidence":
+                cid = d.get("case")
+                if cid in self.cases and "evidence" in d:
+                    self.cases[cid]["evidence"] = d["evidence"]
 
     def verify_chain(self):
         prev = "GENESIS"
@@ -113,21 +132,36 @@ class EvalReplay:
 
     def record(self, case_id, in_hash, out_hash, cfg_hash, evidence_hash=None):
         """记录即锚定：三元组（可带证据哈希）入链。"""
-        if case_id in self.cases:
+        # v0.7.3：查重覆盖 legacy 案例（旧格式链恢复后无法重建三元组，同样拒绝
+        # 重锚定，防换卷重写）；拒绝路径入链留痕（此前零留痕）
+        if case_id in self.cases or case_id in self.legacy_ids:
+            self._append("record_rejected", {"case": case_id, "reason": "already_recorded"})
             return False, "already_recorded"
         self.cases[case_id] = {"in": in_hash, "out": out_hash,
                                "cfg": cfg_hash, "evidence": evidence_hash}
-        self._append("record", {"case": case_id})
+        # v0.7.3：事件 detail 携带三元组与证据哈希——恢复路径可从链重放重建
+        # 锚定态（旧格式只存 case_id，重启后锚定态丢失）
+        self._append("record", {"case": case_id, "in": in_hash, "out": out_hash,
+                                "cfg": cfg_hash, "evidence": evidence_hash})
         return True, "recorded"
 
     def verify(self, case_id, in_hash, out_hash, cfg_hash):
         """重放即复算：三元组任一漂移即拆穿。"""
         rec = self.cases.get(case_id)
         if rec is None:
+            if case_id in self.legacy_ids:
+                # v0.7.3：legacy 案例三元组不可知，fail-closed 不猜
+                self._append("verify_fail", {"case": case_id,
+                                             "reason": "legacy_not_replayable"})
+                return False, "legacy_not_replayable"
             return False, "unknown_case"
         if in_hash != rec["in"]:
+            # v0.7.3：input/config 漂移与 output 漂移同口径入链——换考卷/换配置
+            # 的重放失败恰是最需留痕的事件（此前只有 output_drift 入链）
+            self._append("verify_fail", {"case": case_id, "reason": "input_drift"})
             return False, "input_drift"
         if cfg_hash != rec["cfg"]:
+            self._append("verify_fail", {"case": case_id, "reason": "config_drift"})
             return False, "config_drift"
         if out_hash != rec["out"]:
             self._append("verify_fail", {"case": case_id, "reason": "output_drift"})
@@ -141,6 +175,10 @@ class EvalReplay:
         """声称即对账：无记录、无证据、证据不符，一律判假完成。"""
         rec = self.cases.get(case_id)
         if rec is None:
+            if case_id in self.legacy_ids:
+                # v0.7.3：legacy 案例证据态不可知，fail-closed 拒绝对账不猜
+                self._append("claim_fail", {"case": case_id, "reason": "legacy_case"})
+                return False, "fake_completion"
             self._append("claim_fail", {"case": case_id, "reason": "unknown_case"})
             return False, "fake_completion"       # 没考过试就交卷
         if rec["evidence"] is None:
@@ -156,11 +194,15 @@ class EvalReplay:
         """补交证据：已锚定案例补录证据哈希（评测流程后置对账用）。"""
         rec = self.cases.get(case_id)
         if rec is None:
+            if case_id in self.legacy_ids:
+                # v0.7.3：legacy 案例拒绝补交（证据态不可重建，防绕过对账）
+                return False, "legacy_case"
             return False, "unknown_case"
         if rec["evidence"] is not None:
             return False, "evidence_exists"       # 证据不覆盖，防偷换
         rec["evidence"] = evidence_hash
-        self._append("attach_evidence", {"case": case_id})
+        # v0.7.3：事件 detail 携带证据哈希，恢复路径可重建
+        self._append("attach_evidence", {"case": case_id, "evidence": evidence_hash})
         return True, "attached"
 
 
@@ -233,6 +275,54 @@ def selftest():
     ev.entries[0]["detail"]["case"] = "tampered"
     ok, detail = ev.verify_chain()
     check("篡改可发现", (not ok) and detail["broken_at_seq"] == 1)
+
+    # 12 持久化重启后锚定态重建：复算可用＋重锚定拒绝（v0.7.3 恢复路径半重建修复）
+    with tempfile.TemporaryDirectory() as td:
+        cp = os.path.join(td, "chain.jsonl")
+        ev = EvalReplay(cp)
+        ev.record("c7", IN, OUT, CFG)
+        ev2 = EvalReplay(cp)  # 模拟重启恢复
+        ok, why = ev2.verify("c7", IN, OUT, CFG)
+        check("重启后复算可用", ok and why == "reproducible")
+        ok, why = ev2.record("c7", h("input-x"), h("output-x"), CFG)
+        check("重启后重锚定拒绝", (not ok) and why == "already_recorded")
+        ok, why = ev2.claim_done("c7", h("ev-9"))
+        check("重启后对账语义不变", (not ok) and why == "fake_completion")
+
+    # 13 旧格式链恢复 legacy fail-closed：无法重建三元组的案例拒绝重锚定与复算
+    with tempfile.TemporaryDirectory() as td:
+        cp = os.path.join(td, "legacy.jsonl")
+        legacy_entry = {"seq": 1, "ts": "2026-12-03T00:00:00+08:00",
+                        "event": "record", "detail": {"case": "old-case"},
+                        "prev": "GENESIS",
+                        "hash": _entry_hash(1, "2026-12-03T00:00:00+08:00",
+                                            "record", {"case": "old-case"}, "GENESIS")}
+        with open(cp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(legacy_entry, ensure_ascii=False, sort_keys=True) + "\n")
+        ev = EvalReplay(cp)
+        ok, why = ev.record("old-case", IN, OUT, CFG)
+        check("legacy 重锚定拒绝", (not ok) and why == "already_recorded")
+        ok, why = ev.verify("old-case", IN, OUT, CFG)
+        check("legacy 复算 fail-closed", (not ok) and why == "legacy_not_replayable")
+        ok, why = ev.claim_done("old-case", h("ev"))
+        check("legacy 对账拒绝", (not ok) and why == "fake_completion")
+
+    # 14 重复锚定拒绝入链（v0.7.3 拒绝路径留痕）
+    ev = EvalReplay()
+    ev.record("c8", IN, OUT, CFG)
+    n0 = len(ev.entries)
+    ev.record("c8", IN, OUT, CFG)
+    rej = [e for e in ev.entries[n0:] if e["event"] == "record_rejected"]
+    check("重复锚定拒绝入链", len(ev.entries) > n0 and len(rej) == 1)
+
+    # 15 input/config 漂移拒绝入链（与 output_drift 同口径）
+    ev = EvalReplay()
+    ev.record("c9", IN, OUT, CFG)
+    n0 = len(ev.entries)
+    ev.verify("c9", h("input-x"), OUT, CFG)
+    ev.verify("c9", IN, OUT, h("cfg-x"))
+    reasons = [e["detail"]["reason"] for e in ev.entries[n0:] if e["event"] == "verify_fail"]
+    check("漂移拒绝入链", reasons == ["input_drift", "config_drift"])
 
     passed = sum(1 for _, c in results if c)
     for name, cond in results:
