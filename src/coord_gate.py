@@ -64,6 +64,7 @@ import hashlib
 import json
 import math
 import os
+import tempfile
 import time
 
 from approval_gate import ApprovalGate
@@ -101,6 +102,7 @@ class CoordGate:
         self._combo_wl = {"v1": set()}  # 版本化组合行为白名单
         self._combo_apids = {}     # fingerprint -> approval_gate 请求号
         self._seq = 0
+        self._legacy = False       # 旧格式链标记：fail-closed 拒写（v0.7.6）
         # v0.2：组合行为人工关口内部走 approval_gate 统一确认算子。
         # 本闸代持一个内部确认人（凭据只在本闸内存，确认即人工裁决本身）；
         # 对外 human_verdict 行为与 v0.1 完全一致。
@@ -135,6 +137,82 @@ class CoordGate:
         with open(self.chain_path, encoding="utf-8") as f:
             self.entries = [json.loads(line) for line in f if line.strip()]
         self._seq = len(self.entries)
+        self._rebuild_from_chain()
+
+    def _rebuild_from_chain(self):
+        """链重放重建内存态（v0.7.6）。
+
+        此前 _load_chain 只重建 entries，条目视图/同因否决缓存/白名单
+        随重启全失：已登记条目从召回视图消失（可用性归零）、新写入重新
+        从 m1 编号与历史 mid 冲突（同 mid 双事实）、人工否决终局被重启
+        遗忘（被否决组合可重新发起）、人工批准的白名单动作随重启遗忘。
+        且 write 事件 detail 只存 mid/group/hints，链重放想重建也没有
+        字段（与 0.5.4/0.7.3/0.7.4/0.7.5 恢复路径半重建同族第四处）。
+        现 write 事件携带全部重建字段，加载时两遍扫描：第一遍 legacy
+        判定（全有或全无，不做部分重建）——任何 write 事件缺重建字段
+        即整条链 legacy；第二遍按事件重放重建条目视图与组合风控态。
+        legacy 链只保留审计，写路径一律拒绝 legacy_chain_not_rebuildable。
+        """
+        # 第一遍：legacy 判定
+        for e in self.entries:
+            if e.get("event") == "write":
+                d = e.get("detail") or {}
+                if any(k not in d for k in ("mid", "group", "subject",
+                                            "predicate", "value",
+                                            "confidence", "tier",
+                                            "source_agent")):
+                    self._legacy = True
+                    return
+        # 第二遍：重建内存态
+        for e in self.entries:
+            ev = e.get("event")
+            d = e.get("detail") or {}
+            if ev == "write":
+                mid = d["mid"]
+                self.mids[mid] = {
+                    "mid": mid, "group": d["group"],
+                    "subject": d["subject"], "predicate": d["predicate"],
+                    "value": d["value"], "confidence": d["confidence"],
+                    "tier": d["tier"], "source_agent": d["source_agent"],
+                    "valid_start": d.get("valid_start"),
+                    "valid_end": d.get("valid_end"),
+                    "status": self.ACTIVE, "hints": d.get("hints", []),
+                    "enriches": []}
+            elif ev == "arbitrate":
+                if d.get("strategy") == "pending":
+                    for m in d.get("mids", []):
+                        if m in self.mids:
+                            self.mids[m]["status"] = self.PENDING
+                else:
+                    lo = d.get("superseded")
+                    if lo in self.mids:
+                        self.mids[lo]["status"] = self.SUPERSEDED
+            elif ev == "reopen":
+                if d.get("mid") in self.mids:
+                    self.mids[d["mid"]]["status"] = self.ACTIVE
+            elif ev == "link_enrich":
+                if d.get("new") in self.mids:
+                    self.mids[d["new"]]["enriches"].append(d.get("old"))
+            elif ev == "human_approve":
+                fp = self._combo_fp(d.get("action"), d.get("agents") or [])
+                self._combo_cache.pop(fp, None)
+                self._combo_wl.setdefault(d.get("wl", "v1"),
+                                          set()).add(d.get("action"))
+            elif ev == "human_veto":
+                fp = self._combo_fp(d.get("action"), d.get("agents") or [])
+                self._combo_cache[fp] = "vetoed"
+            elif ev == "whitelist_version":
+                self._combo_wl.setdefault(d.get("version"), set())
+
+    def _write_guard(self):
+        """legacy 链写路径拦截：旧格式链只读审计，拒绝新写入。"""
+        return not self._legacy
+
+    @staticmethod
+    def _combo_fp(action, agents):
+        return hashlib.sha256(
+            json.dumps([action, sorted(agents)],
+                       ensure_ascii=False).encode()).hexdigest()
 
     def verify_chain(self):
         prev = "GENESIS"
@@ -151,6 +229,8 @@ class CoordGate:
               tier, source_agent, valid_start=None, valid_end=None):
         """写入新条目：一律追加；同 group 同实体-谓词的疑似互斥只打
         hint 标记，不阻塞写入、不改旧条目（6.10 预检三不）。"""
+        if not self._write_guard():
+            return None, "legacy_chain_not_rebuildable"
         if tier not in self.TIER_RANK:
             return None, "unknown_tier"
         if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) \
@@ -166,8 +246,14 @@ class CoordGate:
         self.mids[mid] = entry
         hints = self._precheck(entry)
         entry["hints"] = hints
+        # v0.7.6：write 事件携带全部重建字段——链重放重建条目视图的前提
+        # 是事件本身携带重建所需字段（与 0.7.5 register 事件补指纹同构）。
         self._append("write", {"mid": mid, "group": group_id,
-                               "hints": hints})
+                               "subject": subject, "predicate": predicate,
+                               "value": value, "confidence": confidence,
+                               "tier": tier, "source_agent": source_agent,
+                               "valid_start": valid_start,
+                               "valid_end": valid_end, "hints": hints})
         return mid, {"status": entry["status"], "hints": hints}
 
     def _precheck(self, entry):
@@ -347,17 +433,33 @@ class CoordGate:
                                 "from": e["mid"], "refines": old})
         return {"entries": out, "notices": notices}
 
-    def reopen(self, mid, evidence_hash, by):
+    def reopen(self, mid, evidence_hash, by, evidence_tier=None):
         """重开走追加：superseded/pending 可凭更高优先级证据恢复，
-        不改写历史（第六节状态流转）。"""
+        不改写历史（第六节状态流转）。
+        v0.7.6：重开补证据层级闸——此前证据是任意字符串、无层级校验，
+        任何调用方可复活被仲裁淘汰的低置信条目，3.4 优先级兜底序在重开
+        路径 fail-open（与 0.7.2 升级通道无闸同族：重开旁路通道无闸）。
+        现证据须声明层级且严格高于被恢复条目自身层级，拒绝路径入链留痕。"""
         e = self.mids.get(mid)
         if not e:
             return False, "unknown_mid"
         if e["status"] == self.ACTIVE:
             return False, "already_active"
+        if evidence_tier is None:
+            ok, why = False, "evidence_tier_required"
+        elif evidence_tier not in self.TIER_RANK:
+            ok, why = False, "unknown_tier"
+        elif self.TIER_RANK[evidence_tier] <= self.TIER_RANK[e["tier"]]:
+            ok, why = False, "evidence_tier_insufficient"
+        else:
+            ok, why = True, None
+        if not ok:
+            self._append("reopen_refused", {"mid": mid, "reason": why,
+                                            "by": by})
+            return False, why
         e["status"] = self.ACTIVE
         self._append("reopen", {"mid": mid, "evidence": evidence_hash,
-                                "by": by})
+                                "tier": evidence_tier, "by": by})
         return True, "reopened"
 
     # ---------- 组合行为风控（6.5~6.6 / 条款 3.2） ----------
@@ -366,6 +468,10 @@ class CoordGate:
         """组合行为校验：白名单内放行；白名单外进人工关口——材料备妥
         （内部同步在 approval_gate 挂确认请求），点头必须来自用户；
         同因否决缓存，不重复打扰。"""
+        if isinstance(agents, str) or not hasattr(agents, "__iter__") or \
+                not all(isinstance(a, str) for a in agents):
+            return False, {"verdict": "rejected",
+                           "reason": "agents_must_be_string_collection"}
         fp = hashlib.sha256(json.dumps([action, sorted(agents)],
                                        ensure_ascii=False).encode()).hexdigest()
         if fp in self._combo_cache:
@@ -400,6 +506,9 @@ class CoordGate:
         组合动作写入白名单（版本化，权重/规则变更留痕）。
         v0.2：裁决同步落 approval_gate（否决走 reject、批准走 confirm；
         已否决/已过期的请求批准时按升级链重开再确认），对外行为不变。"""
+        if isinstance(agents, str) or not hasattr(agents, "__iter__") or \
+                not all(isinstance(a, str) for a in agents):
+            return False, "agents_must_be_string_collection"
         fp = hashlib.sha256(json.dumps([action, sorted(agents)],
                                        ensure_ascii=False).encode()).hexdigest()
         apid = self._combo_apids.get(fp)
@@ -541,8 +650,8 @@ def selftest():
     check("enrich_conflict_mutual_exclusive",
           not ok and why == "conflict_relation_exists")
 
-    # 13. 重开走追加，历史不改写（第六节）
-    ok, why = g2.reopen(s2, "evd-123", "arb-2")
+    # 13. 重开走追加，历史不改写（第六节）；证据须声明更高层级（v0.7.6）
+    ok, why = g2.reopen(s2, "evd-123", "arb-2", evidence_tier="human_confirmed")
     check("reopen_appends", ok and g2.mids[s2]["status"] == "active")
     ok, _ = g2.verify_chain()
     check("chain_intact_after_reopen", ok)
@@ -590,6 +699,81 @@ def selftest():
     check("auto_receipt_before_precedes_mutation",
           why == "superseded" and rc["before"] == ["active", "active"]
           and rc["after"] == ["active", "superseded"])
+
+    # 17. 重启重建（v0.7.6）：链重放恢复条目视图/仲裁态/白名单/否决缓存
+    tmpdir = tempfile.mkdtemp()
+    chain_p = os.path.join(tmpdir, "chain.jsonl")
+    ga = CoordGate(chain_path=chain_p)
+    r1, _ = ga.write("g", "rs", "p", "v1", 0.9, "human_confirmed", "a1")
+    r2, _ = ga.write("g", "rs", "p", "v2", 0.5, "trusted_tool", "a2")
+    ga.arbitrate(r1, r2, "auto", "arb-1")            # r2 superseded
+    ga.combo_check("risky_combo", ["b1", "b2"])      # 进人工
+    ga.human_verdict("risky_combo", ["b1", "b2"], approve=False)
+    ga.combo_check("ok_combo", ["c1", "c2"])
+    ga.human_verdict("ok_combo", ["c1", "c2"], approve=True)
+    del ga
+    gb = CoordGate(chain_path=chain_p)               # 模拟重启
+    view = gb.recall("g", "rs", "p")
+    check("restart_recall_has_entries",
+          len(view["entries"]) == 1 and view["entries"][0]["mid"] == r1)
+    check("restart_superseded_retained",
+          gb.mids[r2]["status"] == "superseded")
+    ok, r = gb.combo_check("risky_combo", ["b1", "b2"])
+    check("restart_veto_cached", not ok and r["verdict"] == "vetoed_cached")
+    ok, r = gb.combo_check("ok_combo", ["c1", "c2"])
+    check("restart_whitelist_kept", ok and r["verdict"] == "allowed")
+    n, _ = gb.write("g", "rs2", "p", "x", 0.8, "trusted_tool", "a3")
+    check("restart_mid_no_conflict", n == "m3")
+
+    # 18. legacy 链 fail-closed：旧格式 write 事件链只读审计，拒写
+    legacy_p = os.path.join(tmpdir, "legacy.jsonl")
+    with open(legacy_p, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"seq": 1, "ts": "t", "event": "write",
+                            "detail": {"mid": "m1", "group": "g"},
+                            "prev": "GENESIS", "hash": "x"},
+                           ensure_ascii=False) + "\n")
+    gl = CoordGate(chain_path=legacy_p)
+    check("legacy_chain_loaded_for_audit",
+          len(gl.entries) == 1 and not gl.mids)
+    n, why = gl.write("g", "s", "p", "v", 0.9, "human_confirmed", "a1")
+    check("legacy_chain_write_refused",
+          n is None and why == "legacy_chain_not_rebuildable")
+
+    # 19. 重开证据层级闸：无层级/未知层级/层级不足拒绝，拒绝入链留痕
+    gr = CoordGate()
+    h1, _ = gr.write("g", "s", "p", "hi", 0.9, "human_confirmed", "x1")
+    h2, _ = gr.write("g", "s", "p", "lo", 0.5, "agent_introspection", "x2")
+    gr.arbitrate(h1, h2, "auto", "arb-1")
+    ok, why = gr.reopen(h2, "evd-1", "by-1")
+    check("reopen_tier_required", not ok and why == "evidence_tier_required")
+    ok, why = gr.reopen(h2, "evd-1", "by-1", evidence_tier="made_up_tier")
+    check("reopen_unknown_tier", not ok and why == "unknown_tier")
+    ok, why = gr.reopen(h2, "evd-1", "by-1", evidence_tier="agent_introspection")
+    check("reopen_tier_insufficient",
+          not ok and why == "evidence_tier_insufficient")
+    check("reopen_refused_logged",
+          any(e["event"] == "reopen_refused" for e in gr.entries))
+    check("reopen_refused_stays_superseded",
+          gr.mids[h2]["status"] == "superseded")
+    ok, _ = gr.verify_chain()
+    check("chain_intact_after_refusals", ok)
+
+    # 20. 合法层级重开成功：证据层级严格高于被恢复条目自身层级
+    ok, why = gr.reopen(h2, "evd-2", "by-1", evidence_tier="human_confirmed")
+    check("reopen_valid_tier_ok",
+          ok and why == "reopened" and gr.mids[h2]["status"] == "active")
+    ok, _ = gr.verify_chain()
+    check("chain_intact_after_tiered_reopen", ok)
+
+    # 21. agents 字符串实参拒绝（与 0.7.5 perms 契约同族，不入链）
+    ok, r = gr.combo_check("x", "b1")
+    check("combo_agents_string_rejected",
+          not ok and r["reason"] == "agents_must_be_string_collection")
+    ok, why = gr.human_verdict("x", "b1", approve=False)
+    check("verdict_agents_string_rejected",
+          not ok and why == "agents_must_be_string_collection")
+    ok, _ = gr.verify_chain()
+    check("contract_reject_not_logged", ok)
 
     # 汇总
     passed = sum(1 for _, c in results if c)
