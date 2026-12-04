@@ -47,6 +47,7 @@ CLI 自检：
     eval_replay.py selftest
 """
 
+import builtins
 import hashlib
 import json
 import os
@@ -74,6 +75,10 @@ class EvalReplay:
         self.entries = []
         self.cases = {}    # case_id -> {"in":hex,"out":hex,"cfg":hex,"evidence":hex|None}
         self.legacy_ids = set()  # v0.7.3：旧格式链恢复时无法重建三元组的案例（fail-closed）
+        # v0.8.0：持久化健康态（persist_status 读出口可见）
+        self._persist_errors = 0
+        self._last_flush_error = None
+        self._corrupt_tail = None
         if chain_path and os.path.exists(chain_path):
             self._load_chain()
 
@@ -94,13 +99,67 @@ class EvalReplay:
         if not self.chain_path:
             return
         os.makedirs(os.path.dirname(self.chain_path) or ".", exist_ok=True)
-        with open(self.chain_path, "w", encoding="utf-8") as f:
-            for e in self.entries:
-                f.write(json.dumps(e, ensure_ascii=False, sort_keys=True) + "\n")
+        tmp_path = self.chain_path + ".tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                for e in self.entries:
+                    f.write(json.dumps(e, ensure_ascii=False, sort_keys=True) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            # v0.8.0：原子替换——中断/写失败时原链完好，不再覆盖截断
+            os.replace(tmp_path, self.chain_path)
+        except OSError as exc:
+            # v0.8.0：写失败降级内存留痕不阻塞主流程（对齐 sop-retrieval-mcp
+            # 0.1.18 招数）——此前 open("w") 覆盖写一打开即截断原链，写中途
+            # 失败即销毁全部链上证据，且 OSError 裸崩炸穿 record 等主流程。
+            self._persist_errors += 1
+            self._last_flush_error = "%s %s" % (
+                time.strftime("%Y-%m-%dT%H:%M:%S+08:00"), exc)
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
 
     def _load_chain(self):
-        with open(self.chain_path, encoding="utf-8") as f:
-            self.entries = [json.loads(line) for line in f if line.strip()]
+        # v0.8.0：损坏隔离留证不阻塞启动（对齐 sop-retrieval-mcp 0.1.18 招数）——
+        # 此前半截 JSON 行 json.loads 裸崩，一次中断写坏链文件后实例永久起不来
+        # （fail-closed 退化成 fail-broken）。完整前缀照常载入，损坏尾部隔离
+        # 备份留证，损坏事实入链留痕；断链位置由 verify_chain 判定。
+        try:
+            with open(self.chain_path, "rb") as f:
+                raw = f.read()
+        except OSError as exc:
+            self._persist_errors += 1
+            self._last_flush_error = "load_failed %s" % exc
+            return
+        lines = raw.splitlines(keepends=True)
+        entries, corrupt_bytes = [], b""
+        for i, line in enumerate(lines):
+            if not line.strip():
+                continue
+            try:
+                entries.append(json.loads(line.decode("utf-8")))
+            except (ValueError, UnicodeDecodeError):
+                corrupt_bytes = b"".join(lines[i:])
+                break
+        self.entries = entries
+        if corrupt_bytes:
+            self._corrupt_tail = "%d bytes isolated at entry %d" % (
+                len(corrupt_bytes), len(entries) + 1)
+            try:
+                bak = "%s.corrupt-%s" % (
+                    self.chain_path, time.strftime("%Y%m%d%H%M%S"))
+                with open(bak, "wb") as f:
+                    f.write(corrupt_bytes)
+                self._corrupt_tail += " backup=%s" % os.path.basename(bak)
+            except OSError:
+                pass
+            try:
+                self._append("chain_corrupt_isolated",
+                             {"detail": self._corrupt_tail})
+            except Exception:
+                pass
         # v0.7.3：恢复路径从链重放重建锚定态——旧版只重建 entries 不重建 cases，
         # 重启后锚定查重失效（同 case 可重锚定换卷换答案）、复算能力归零。
         # 新格式 record 事件携带三元组哈希可完整重建；旧格式（detail 无三元组）
@@ -127,6 +186,15 @@ class EvalReplay:
                 return False, {"broken_at_seq": e["seq"]}
             prev = e["hash"]
         return True, {"entries": len(self.entries)}
+
+    def persist_status(self):
+        """v0.8.0：持久化状态读出口（对齐 sop-retrieval-mcp 0.1.9 persisted
+        回传招数）——纯内存模式 persisted=False 调用方可感知，写失败与损坏
+        隔离不再静默。"""
+        return {"persisted": self.chain_path is not None,
+                "flush_errors": self._persist_errors,
+                "last_flush_error": self._last_flush_error,
+                "corrupt_tail": self._corrupt_tail}
 
     # ---------- 记录与复算 ----------
 
@@ -362,6 +430,82 @@ def selftest():
           ev.cases == {} and not any(e["event"] == "record" for e in ev.entries))
     ok, why = ev.record("c10", IN, OUT, CFG)
     check("合法锚定不受影响", ok and why == "recorded")
+
+    # 18（0.8.0）原子写：写中途失败（磁盘满/中断）不销毁原链、不裸崩
+    with tempfile.TemporaryDirectory() as td:
+        cp = os.path.join(td, "chain.jsonl")
+        ev = EvalReplay(cp)
+        ev.record("c1", IN, OUT, CFG, h("ev-1"))
+        ev.record("c2", h("in-2"), h("out-2"), h("cfg-2"))
+        snapshot = open(cp, encoding="utf-8").read()
+        real_open = builtins.open
+
+        def sabotaged_open(file, mode="r", *a, **k):
+            f = real_open(file, mode, *a, **k)
+            if "w" in mode and os.path.abspath(str(file)) in (
+                    os.path.abspath(cp), os.path.abspath(cp) + ".tmp"):
+                class FW:
+                    def __init__(self):
+                        self.f, self.n = f, 0
+                    def write(self, s):
+                        self.n += 1
+                        if self.n >= 2:
+                            raise OSError(28, "No space left on device")
+                        return self.f.write(s)
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *a):
+                        self.f.close()
+                        return False
+                return FW()
+            return f
+
+        builtins.open = sabotaged_open
+        crashed = False
+        try:
+            ev.record("c3", h("in-3"), h("out-3"), h("cfg-3"))
+        except OSError:
+            crashed = True
+        finally:
+            builtins.open = real_open
+        after = open(cp, encoding="utf-8").read()
+        check("写失败不裸崩（降级留痕）", not crashed)
+        check("写失败原链证据完好（原子替换）", after == snapshot)
+        st = ev.persist_status()
+        check("写失败 persist_status 可见",
+              st["flush_errors"] >= 1 and st["last_flush_error"] is not None)
+        ok, why = ev.record("c3", h("in-3"), h("out-3"), h("cfg-3"))
+        check("写失败后锚定态保留且防重锚定仍生效",
+              (not ok) and why == "already_recorded" and "c3" in ev.cases)
+        ev.record("c4", h("in-4"), h("out-4"), h("cfg-4"))
+        check("写失败恢复后新锚定正常入链",
+              ev.record("c5", h("in-5"), h("out-5"), h("cfg-5")) == (True, "recorded"))
+
+    # 19（0.8.0）损坏链隔离：半截 JSON 不裸崩，前缀载入＋尾部备份留证
+    with tempfile.TemporaryDirectory() as td:
+        cp = os.path.join(td, "chain.jsonl")
+        ev = EvalReplay(cp)
+        ev.record("c1", IN, OUT, CFG, h("ev-1"))
+        ev.record("c2", h("in-2"), h("out-2"), h("cfg-2"))
+        lines = open(cp, encoding="utf-8").read().splitlines(keepends=True)
+        with open(cp, "w", encoding="utf-8") as f:   # 模拟中断写残留半截行
+            f.write(lines[0] + lines[1][:8])
+        ev2 = EvalReplay(cp)                          # 修复前此处裸崩起不来
+        ok, why = ev2.verify("c1", IN, OUT, CFG)
+        check("损坏链装载不裸崩且前缀可复算", ok and why == "reproducible")
+        st = ev2.persist_status()
+        check("损坏隔离留证可见", st["corrupt_tail"] is not None
+              and "backup=" in st["corrupt_tail"])
+        check("损坏事实入链留痕",
+              any(e["event"] == "chain_corrupt_isolated" for e in ev2.entries))
+        backups = [n for n in os.listdir(td) if ".corrupt-" in n]
+        check("损坏尾部备份文件在场", len(backups) == 1)
+
+    # 20（0.8.0）纯内存模式持久化状态可感知
+    ev = EvalReplay()
+    ev.record("c1", IN, OUT, CFG)
+    check("内存模式 persisted=False 可感知",
+          ev.persist_status()["persisted"] is False)
 
     passed = sum(1 for _, c in results if c)
     for name, cond in results:

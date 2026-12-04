@@ -7,6 +7,9 @@
 
 | 日期 | 缺陷 | 固化位置 | 用例 |
 | --- | --- | --- | --- |
+| 2026-12-05 | 评测算子：链文件覆盖写零防线——open("w") 一打开即截断原链，写中途失败即销毁全部链上证据且 OSError 裸崩炸穿主流程（改 tmp+fsync+os.replace 原子替换，写失败降级内存留痕） | src/eval_replay.py selftest 第 18 组 | 写失败不裸崩／原链证据完好／persist_status 可见／锚定态保留防重锚定 |
+| 2026-12-05 | 评测算子：损坏链装载零防线——半截 JSON 行 json.loads 裸崩，一次中断写坏文件后实例永久起不来（改逐行解析损坏隔离，前缀载入＋尾部备份留证＋损坏事实入链） | src/eval_replay.py selftest 第 19 组 | 损坏链装载不裸崩且前缀可复算／隔离留证可见／损坏事实入链／备份文件在场 |
+| 2026-12-05 | 评测算子：纯内存模式 record 报成功但零持久化零回传（新增 persist_status 读出口，persisted=False 可感知） | src/eval_replay.py selftest 第 20 组 | 内存模式 persisted=False 可感知 |
 | 2026-11-28 | 协同闸：人工批准后未清除同因否决缓存，同组合重复动作被旧缓存误拦 | src/coord_gate.py selftest | 人工批准清除同因缓存（`_combo_cache.pop`） |
 | 2026-11-28 | 协同闸：时序递进用例缺 valid_end 导致分类误拒 | src/coord_gate.py selftest | 时序递进不算冲突（给 m1 补 valid_end） |
 | 2026-11-28 | 编排层：规则包损坏在装配期抛异常而非管线期 fail-closed | src/runtime_harness.py selftest | fail-closed 拒绝／喂熔断／熔断后拒绝 三连 |
