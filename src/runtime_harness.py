@@ -420,6 +420,17 @@ class RuntimeHarness:
                                                "confirmations":
                                                    len(a_info.get("confirmations", [])),
                                                "required": a_info.get("required")}
+                        # v0.7.7：确认凭证绑定校验——approval_id 只验
+                        # approved 状态会让 L3 单人确认放行 L4 双人动作、
+                        # 跨动作复用确认凭证（复现 .tmp/repro/
+                        # repro_constraint_1543.py）。确认请求的 action
+                        # 须与当前动作一致、risk_level 须与当前档位一致、
+                        # required 须达到当前档位需要人数，脱钩一律拒绝。
+                        if a_status == "approved" and (
+                                a_info.get("action") != action
+                                or a_info.get("risk_level") != risk
+                                or (a_info.get("required") or 0) < need):
+                            a_status = "mismatch"
                         if a_status == "approved":
                             r_entry["decision"] = "CONFIRMED"
                             trace.append(r_entry)
@@ -846,6 +857,40 @@ def selftest():
     v = h9.process("agent-1", "batch_update", ev_batch,
                    confirmations=["manager-1"])
     check("confirmations 兼容路径仍放行", v["decision"] == "ALLOW")
+
+    # 16b. 确认凭证绑定校验（v0.7.7）：approval_id 只验 approved 状态会让
+    # L3 单人确认放行 L4 双人动作、跨动作复用确认凭证——确认请求的
+    # action/risk_level/required 须与当前动作和档位绑定，脱钩一律拒绝
+    h11c = RuntimeHarness.from_template("expense")
+    h11c.register_agent("agent-1", "secret-1", ["batch_update", "export"])
+    h11c.approval.register_confirmer("manager-1", "cred-m1", ["财务经理"])
+    # L3 单人确认达标后，凭证拿去放行 L4 双人动作 → 拒绝
+    h11c.approval.request("AP-B1", "batch_update", 3, required=1,
+                          roles=["财务经理"])
+    h11c.approval.confirm("AP-B1", "manager-1", "cred-m1")
+    v = h11c.process("agent-1", "export", ev_send2, approval_id="AP-B1")
+    check("L3 单人凭证放行 L4 动作拒绝", v["decision"] == "DENY"
+          and v["reason"] == "approval_mismatch")
+    # 同一凭证跨动作复用（同档位不同动作）→ 拒绝
+    h11c.approval.request("AP-B2", "batch_update", 3, required=1,
+                          roles=["财务经理"])
+    h11c.approval.confirm("AP-B2", "manager-1", "cred-m1")
+    v = h11c.process("agent-1", "export", ev_send2, approval_id="AP-B2")
+    check("跨动作复用凭证拒绝", v["decision"] == "DENY"
+          and v["reason"] == "approval_mismatch")
+    # 同动作同档位合法凭证 → 仍放行（不误伤）
+    v = h11c.process("agent-1", "batch_update", ev_batch2,
+                     approval_id="AP-B2")
+    check("绑定匹配合法凭证仍放行", v["decision"] == "ALLOW")
+    # L4 双确认齐全的凭证拿去放行 L3 动作 → 档位不符拒绝
+    h11c.approval.register_confirmer("cfo-2", "cred-c2", ["*"])
+    h11c.approval.request("AP-B3", "export", 4, required=2, roles=["*"])
+    h11c.approval.confirm("AP-B3", "manager-1", "cred-m1")
+    h11c.approval.confirm("AP-B3", "cfo-2", "cred-c2")
+    v = h11c.process("agent-1", "batch_update", ev_batch2,
+                     approval_id="AP-B3")
+    check("跨档位凭证拒绝", v["decision"] == "DENY"
+          and v["reason"] == "approval_mismatch")
 
     # 17. 接管恢复状态机（v0.7.0）：五态全路径＋异常回退
     h12 = RuntimeHarness.from_template(

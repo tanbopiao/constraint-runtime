@@ -449,7 +449,12 @@ class ApprovalGate:
                                      "deadline": req["deadline"]})
         return req["status"], {"confirmations": list(req["confirmations"]),
                                "required": req["required"],
-                               "levels": len(req["levels"])}
+                               "levels": len(req["levels"]),
+                               # v0.7.7：补回 action/risk_level——编排层
+                               # 消费确认状态须复核凭证与动作/档位的绑定
+                               # （复现 .tmp/repro/repro_constraint_1543.py）
+                               "action": req["action"],
+                               "risk_level": req["risk_level"]}
 
     def escalate(self, approval_id, to_roles, subject=None, credential=None):
         """升级：超时或否决后升级到上一级确认人。升级链留痕，确认窗口
