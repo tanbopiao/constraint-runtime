@@ -168,6 +168,15 @@ def ledger_verify() -> str:
     return json.dumps({"chain_ok": chain_ok, "replay": replay}, ensure_ascii=False)
 
 
+@mcp.tool()
+def ledger_events(kind: str = "", limit: int = 20) -> str:
+    """台账读出口：统计全链事件分类（含全部拒绝/接管留痕），可按事件
+    顶层键过滤（kind 传事件顶层键，如 gate、takeover_restore_refused），
+    返回最近 limit 条摘要。修复「台账事件有写无读」（0.7.9）。"""
+    out = _ledger.events(kind=kind or None, limit=limit)
+    return json.dumps({"ok": True, **out}, ensure_ascii=False, default=str)
+
+
 # ---------- 身份闸（L1） ----------
 
 @mcp.tool()

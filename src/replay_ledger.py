@@ -78,6 +78,27 @@ class ReplayLedger:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         return h
 
+    def events(self, kind=None, limit=20):
+        """台账读出口：统计全链事件分类（含全部拒绝/接管留痕），
+        可按事件顶层键过滤，返回最近 limit 条摘要。
+        修复「台账事件有写无读」：写入面丰富而操作面只能验真伪、
+        看不到链上发生了什么（0.7.9）。"""
+        stats = {}
+        for e in self.entries:
+            for k in e["event"]:
+                stats[k] = stats.get(k, 0) + 1
+        matched = [e for e in self.entries
+                   if kind is None or kind in e["event"]]
+        window = matched[-limit:] if (limit and limit > 0) else matched
+        return {"total_entries": len(self.entries),
+                "kinds": stats,
+                "matched": len(matched),
+                "events": [{"seq": e["seq"], "ts": e["ts"],
+                            "event": e["event"],
+                            "decision": e["verdict"].get("decision")
+                            if isinstance(e["verdict"], dict) else e["verdict"]}
+                           for e in window]}
+
     def verify_chain(self):
         """全链校验：逐条重算哈希并核对前链指针。"""
         prev = "GENESIS"
@@ -158,6 +179,31 @@ def selftest():
         # 注意：文件里是未篡改的正本
         chain_ok2, _ = led2.verify_chain()
         check("从文件恢复后链校验仍通过", chain_ok2)
+
+        # 0.7.9 回归：台账事件有写无读——读出口能统计、过滤、取回事件内容
+        led2.append({"gate": "coord_arbitrate", "action": "reject",
+                     "reason": "invalid_confidence"}, {"decision": "reject"})
+        led2.append({"gate": "output_issue", "action": "reject",
+                     "reason": "symbol_replay"}, {"decision": "reject"})
+        led2.append({"takeover_restore_refused": {"why": "chain_broken"}},
+                    {"decision": "refused"})
+        ev_out = led2.events()
+        check("读出口统计全链事件分类（含拒绝留痕）",
+              ev_out["total_entries"] == 5
+              and ev_out["kinds"].get("gate") == 2
+              and ev_out["kinds"].get("takeover_restore_refused") == 1)
+        ev_filtered = led2.events(kind="takeover_restore_refused")
+        check("按事件类型过滤只返回匹配条目",
+              ev_filtered["matched"] == 1
+              and ev_filtered["events"][0]["decision"] == "refused")
+        ev_rejects = led2.events(kind="gate", limit=1)
+        check("limit 截取最近条目且内容与写入一致",
+              len(ev_rejects["events"]) == 1
+              and ev_rejects["events"][0]["event"]["reason"] == "symbol_replay"
+              and ev_rejects["events"][0]["seq"] == 3)
+        ev_empty = ReplayLedger().events()
+        check("空台账读出口零噪音（total 0 不报错）",
+              ev_empty["total_entries"] == 0 and ev_empty["events"] == [])
 
     print("SELFTEST %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
