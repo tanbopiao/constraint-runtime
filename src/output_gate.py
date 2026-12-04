@@ -128,7 +128,23 @@ class OutputGate:
     # ---------- 签发 ----------
 
     def issue(self, agent_id, content, version="v1"):
-        """签发信符：绑定内容哈希与身份，受每日配额约束。"""
+        """签发信符：绑定内容哈希与身份，受每日配额约束。
+
+        v0.7.8：标识与入链值契约前置——agent_id/version 不可哈希或
+        不可序列化、content 非字符串此前在查表、content.encode 或
+        _append 处裸崩；半提交变体（配额内存已扣、信符已入册、链上
+        无 issue 事件）会让重启后的配额重建少计、限额被绕过。契约
+        校验全部前置到配额扣减之前，拒绝入链留痕。
+        """
+        if not isinstance(agent_id, str):
+            self._append("issue_deny", {"reason": "invalid_agent"})
+            return None
+        if not isinstance(content, str):
+            self._append("issue_deny", {"reason": "invalid_content"})
+            return None
+        if not isinstance(version, str):
+            self._append("issue_deny", {"reason": "invalid_version"})
+            return None
         self._roll_day()
         used = self.issued_today.get(agent_id, 0)
         if used >= self.daily_quota:
@@ -148,7 +164,18 @@ class OutputGate:
     def release(self, symbol, content):
         """发布核验：信符有效 + 内容一致 + 未用过，缺一即拒绝零副作用。
         拒绝（含无信符与重放）同样入链留痕——重放尝试是最需要可审计的
-        安全事件，不得在防篡改台账之外静默消失（0.5.1 评审修正）。"""
+        安全事件，不得在防篡改台账之外静默消失（0.5.1 评审修正）。
+
+        v0.7.8：symbol/content 字符串契约前置——不可哈希 symbol 此前在
+        查表处裸崩 TypeError 零留痕，content 非字符串在哈希处裸崩；
+        现拒绝入链后响亮返回，与 no_symbol 等拒绝同口径。
+        """
+        if not isinstance(symbol, str):
+            self._append("release_deny", {"reason": "invalid_symbol"})
+            return False, "invalid_symbol"
+        if not isinstance(content, str):
+            self._append("release_deny", {"reason": "invalid_content"})
+            return False, "invalid_content"
         rec = self.symbols.get(symbol)
         if rec is None:
             self._append("release_deny", {"reason": "no_symbol"})
@@ -272,6 +299,28 @@ def selftest():
     s = g2.issue("a1", "m3")
     check("重启后超配额仍拒绝", s is None)
     os.unlink(qpath)
+
+    # 12（0.7.8）标识通道契约：不可哈希/非字符串实参拒绝入链，不再裸崩
+    g = OutputGate(daily_quota=3)
+    check("issue 不可哈希 agent_id 拒绝", g.issue(["a1"], "x") is None)
+    check("issue content 非字符串拒绝", g.issue("a1", b"bytes") is None)
+    check("issue version 非字符串拒绝", g.issue("a1", "x", version=["v2"]) is None)
+    check("issue 契约拒绝入链",
+          any(e["event"] == "issue_deny" and e["detail"]["reason"] == "invalid_agent"
+              for e in g.entries))
+    # 半提交封堵：配额未被扣（三次拒绝后仍可签满 3 张）
+    syms = [g.issue("a1", f"m{i}") for i in range(4)]
+    check("契约拒绝不消耗配额（配额语义不变）",
+          all(s is not None for s in syms[:3]) and syms[3] is None)
+    ok, why = g.release(["sym"], "x")
+    check("release 不可哈希 symbol 拒绝",
+          (not ok) and why == "invalid_symbol")
+    ok, why = g.release("ghost", b"bytes")
+    check("release content 非字符串拒绝",
+          (not ok) and why == "invalid_content")
+    check("release 契约拒绝入链且验链通过",
+          any(e["event"] == "release_deny" and e["detail"]["reason"] == "invalid_symbol"
+              for e in g.entries) and g.verify_chain()[0])
 
     passed = sum(1 for _, c in results if c)
     for name, cond in results:

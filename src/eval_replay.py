@@ -131,7 +131,19 @@ class EvalReplay:
     # ---------- 记录与复算 ----------
 
     def record(self, case_id, in_hash, out_hash, cfg_hash, evidence_hash=None):
-        """记录即锚定：三元组（可带证据哈希）入链。"""
+        """记录即锚定：三元组（可带证据哈希）入链。
+
+        v0.7.8：标识与入链值契约前置——case_id/三元组哈希非字符串此前
+        在查表（不可哈希 case_id 裸崩 TypeError）或 _append（不可序列化
+        哈希在 cases 已入册后裸崩，锚定态内存有、链上无，重启后可换卷
+        重锚定）处破防。契约校验前置到 cases 变更之前。
+        """
+        if not isinstance(case_id, str):
+            return False, "invalid_case_id"
+        if not (isinstance(in_hash, str) and isinstance(out_hash, str)
+                and isinstance(cfg_hash, str)
+                and (evidence_hash is None or isinstance(evidence_hash, str))):
+            return False, "invalid_hash"
         # v0.7.3：查重覆盖 legacy 案例（旧格式链恢复后无法重建三元组，同样拒绝
         # 重锚定，防换卷重写）；拒绝路径入链留痕（此前零留痕）
         if case_id in self.cases or case_id in self.legacy_ids:
@@ -147,6 +159,8 @@ class EvalReplay:
 
     def verify(self, case_id, in_hash, out_hash, cfg_hash):
         """重放即复算：三元组任一漂移即拆穿。"""
+        if not isinstance(case_id, str):   # v0.7.8 契约：不可哈希 case_id 拒绝
+            return False, "invalid_case_id"
         rec = self.cases.get(case_id)
         if rec is None:
             if case_id in self.legacy_ids:
@@ -173,6 +187,8 @@ class EvalReplay:
 
     def claim_done(self, case_id, evidence_hash):
         """声称即对账：无记录、无证据、证据不符，一律判假完成。"""
+        if not isinstance(case_id, str):   # v0.7.8 契约：不可哈希 case_id 拒绝
+            return False, "invalid_case_id"
         rec = self.cases.get(case_id)
         if rec is None:
             if case_id in self.legacy_ids:
@@ -192,6 +208,10 @@ class EvalReplay:
 
     def attach_evidence(self, case_id, evidence_hash):
         """补交证据：已锚定案例补录证据哈希（评测流程后置对账用）。"""
+        if not isinstance(case_id, str):   # v0.7.8 契约：不可哈希 case_id 拒绝
+            return False, "invalid_case_id"
+        if not isinstance(evidence_hash, str):   # v0.7.8：入链值契约
+            return False, "invalid_hash"
         rec = self.cases.get(case_id)
         if rec is None:
             if case_id in self.legacy_ids:
@@ -323,6 +343,25 @@ def selftest():
     ev.verify("c9", IN, OUT, h("cfg-x"))
     reasons = [e["detail"]["reason"] for e in ev.entries[n0:] if e["event"] == "verify_fail"]
     check("漂移拒绝入链", reasons == ["input_drift", "config_drift"])
+
+    # 16（0.7.8）标识通道契约：不可哈希 case_id 拒绝，不再裸崩
+    ev = EvalReplay()
+    check("record 不可哈希 case_id 拒绝",
+          ev.record(["c"], IN, OUT, CFG) == (False, "invalid_case_id"))
+    check("verify/claim_done/attach 不可哈希 case_id 拒绝",
+          ev.verify(["c"], IN, OUT, CFG) == (False, "invalid_case_id")
+          and ev.claim_done(["c"], h("e")) == (False, "invalid_case_id")
+          and ev.attach_evidence(["c"], h("e")) == (False, "invalid_case_id"))
+
+    # 17（0.7.8）写入口半提交封堵：不可序列化哈希在 cases 入册前拒绝
+    ev = EvalReplay()
+    check("record 不可序列化哈希拒绝",
+          ev.record("c10", object(), OUT, CFG) == (False, "invalid_hash")
+          and ev.attach_evidence("c10x", object()) == (False, "invalid_hash"))
+    check("拒绝后锚定态零污染（cases 无残账、链上无 record）",
+          ev.cases == {} and not any(e["event"] == "record" for e in ev.entries))
+    ok, why = ev.record("c10", IN, OUT, CFG)
+    check("合法锚定不受影响", ok and why == "recorded")
 
     passed = sum(1 for _, c in results if c)
     for name, cond in results:

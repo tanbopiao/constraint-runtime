@@ -61,6 +61,16 @@ def _entry_hash(seq, ts, event, detail, prev):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _jsonable(value):
+    """v0.7.8：入链值可序列化契约——不可序列化值进 detail 会让 _append
+    在内存变更之后裸崩，造成「内存已改、链上无账」的半提交。"""
+    try:
+        json.dumps(value)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 class SettlementGate:
     """结算凭证闸：认领即签发、回写即核验、重试即作废。"""
 
@@ -144,7 +154,16 @@ class SettlementGate:
     # ---------- 三铁律 ----------
 
     def claim(self, task_id):
-        """认领即签发：状态迁移与凭证签发同一原子操作。"""
+        """认领即签发：状态迁移与凭证签发同一原子操作。
+
+        v0.7.8：task_id 字符串契约——不可哈希标识此前在查表处裸崩
+        TypeError 零留痕（agent-eval-engine 0.3.7 标识通道同族），
+        现拒绝路径入链留痕后返回 None，与 already_settled 拒绝同口径。
+        """
+        if not isinstance(task_id, str):
+            self._append("claim_rejected",
+                         {"task": repr(task_id), "reason": "invalid_task_id"})
+            return None
         task = self.tasks.get(task_id)
         if task is None:
             self._slot += 1
@@ -168,7 +187,21 @@ class SettlementGate:
 
         0.5.2：拒绝路径（未知任务/非执行中/过期凭证）同步入哈希链——
         过期凭证回写正是最需事后可复算的安全事件，拒绝留痕不属副作用。
+
+        v0.7.8：标识与回写值契约前置——task_id 非字符串拒绝入链；
+        outcome 不可序列化时若放行到 _append，会在状态已改、凭证已清
+        之后裸崩，造成「内存已 settled、链上无 settle 事件」的半提交
+        （重启重放回 processing，已完成的任务可被重复执行）。契约校验
+        全部前置到任何内存变更之前。
         """
+        if not isinstance(task_id, str):
+            self._append("settle_rejected",
+                         {"task": repr(task_id), "reason": "invalid_task_id"})
+            return False, "invalid_task_id"
+        if not _jsonable(outcome):
+            self._append("settle_rejected",
+                         {"task": task_id, "reason": "invalid_outcome"})
+            return False, "invalid_outcome"
         task = self.tasks.get(task_id)
         if task is None:
             self._append("settle_rejected",
@@ -319,6 +352,36 @@ def selftest():
           r15b is not None and g15b.settle("t15", r15b["token"], "ok") == (True, "settled"))
     check("重启恢复后验链通过", g15b.verify_chain()[0])
     os.unlink(chain14); os.unlink(chain15)
+
+    # 16（0.7.8）标识通道契约：不可哈希 task_id 拒绝入链，不再裸崩
+    g = SettlementGate()
+    check("claim 不可哈希 task_id 拒绝", g.claim(["t"]) is None)
+    check("claim 契约拒绝入链",
+          any(e["event"] == "claim_rejected"
+              and e["detail"].get("reason") == "invalid_task_id"
+              for e in g.entries))
+    ok, why = g.settle(["t"], "x", "ok")
+    check("settle 不可哈希 task_id 拒绝",
+          (not ok) and why == "invalid_task_id"
+          and any(e["event"] == "settle_rejected"
+                  and e["detail"].get("reason") == "invalid_task_id"
+                  for e in g.entries))
+
+    # 17（0.7.8）写入口半提交封堵：不可序列化 outcome 在内存变更前拒绝
+    g = SettlementGate()
+    r = g.claim("t17")
+    ok, why = g.settle("t17", r["token"], object())
+    check("settle 不可序列化 outcome 拒绝",
+          (not ok) and why == "invalid_outcome")
+    check("拒绝后内存态零污染（仍 processing、凭证在位）",
+          g.tasks["t17"]["state"] == "processing"
+          and g.tasks["t17"]["token"] == r["token"])
+    check("拒绝路径入链且验链通过",
+          any(e["event"] == "settle_rejected"
+              and e["detail"].get("reason") == "invalid_outcome"
+              for e in g.entries) and g.verify_chain()[0])
+    ok, why = g.settle("t17", r["token"], {"result": "ok"})
+    check("合法 outcome 回写不受影响", ok and why == "settled")
 
     passed = sum(1 for _, c in results if c)
     for name, cond in results:

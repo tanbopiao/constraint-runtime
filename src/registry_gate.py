@@ -130,7 +130,19 @@ class RegistryGate:
 
     def register(self, name, version, content_hash, registered_by="system"):
         """注册组件：同名同哈希拒绝（查重先行）；版本低于已登记最高版
-        拒绝（只进不退）；已下线组件须先恢复再升版。"""
+        拒绝（只进不退）；已下线组件须先恢复再升版。
+
+        v0.7.8：标识与入链值契约前置——name/content_hash/registered_by
+        非字符串此前在查表或 _append 处裸崩 TypeError（不可哈希 name）
+        或半提交（真值已入册、链上无 register 事件，重启后组件从目录
+        消失）。契约校验全部前置到 setdefault 之前，内存零污染。
+        """
+        if not isinstance(name, str):
+            return False, "invalid_name"
+        if not isinstance(content_hash, str):
+            return False, "invalid_content_hash"
+        if not isinstance(registered_by, str):
+            return False, "invalid_registered_by"
         if _parse_version(version) is None:
             return False, "invalid_version"
         comp = self.components.setdefault(
@@ -168,6 +180,8 @@ class RegistryGate:
 
     def revoke(self, name, by="system"):
         """下线组件：打视图标记，记录保留在档，可恢复。"""
+        if not isinstance(name, str) or not isinstance(by, str):   # v0.7.8 契约
+            return False, "invalid_name"
         comp = self.components.get(name)
         if not comp:
             return False, "unknown_component"
@@ -179,6 +193,8 @@ class RegistryGate:
 
     def restore(self, name, by="system"):
         """恢复下线组件：走追加记录，不改写历史。"""
+        if not isinstance(name, str) or not isinstance(by, str):   # v0.7.8 契约
+            return False, "invalid_name"
         comp = self.components.get(name)
         if not comp:
             return False, "unknown_component"
@@ -314,6 +330,20 @@ def selftest():
     ok, why = reg2.register("svc2", "1.0.0.0", "hash-y")
     check("equiv_four_segment_zero_rejected",
           not ok and why == "version_downgrade_rejected")
+
+    # 14（0.7.8）标识通道契约：不可哈希 name 拒绝，不再裸崩
+    reg3 = RegistryGate()
+    check("register 不可哈希 name 拒绝",
+          reg3.register(["svc"], "1.0.0", "h") == (False, "invalid_name"))
+    check("register 不可序列化 content_hash 拒绝",
+          reg3.register("svc", "1.0.0", object()) == (False, "invalid_content_hash"))
+    check("revoke/restore 不可哈希 name 拒绝",
+          reg3.revoke(["svc"]) == (False, "invalid_name")
+          and reg3.restore(["svc"]) == (False, "invalid_name"))
+    # 半提交封堵：拒绝后真值零污染、链上无残账
+    check("契约拒绝后真值零污染",
+          reg3.components == {} and len(reg3.entries) == 0
+          and reg3.verify()[0])
 
     # 汇总
     passed = sum(1 for _, c in results if c)
