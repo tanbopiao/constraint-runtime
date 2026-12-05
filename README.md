@@ -2,14 +2,16 @@
 
 # constraint-runtime · 智能体约束运行时组件集
 
+> **Constraint Runtime** — ten guardrail widgets for AI agents and embodied AI: fence rule engine, shadow runner, circuit breaker, replay ledger, and more, plus a config-driven pipeline that wires them together. Pure Python stdlib, zero dependencies, single-file ready.
+
 [![MCP server](https://glama.ai/mcp/servers/tanbopiao/constraint-runtime/badges/score.svg)](https://glama.ai/mcp/servers/tanbopiao/constraint-runtime)
 
 > 给通用智能体/具身智能装上笼头的十个小部件：**围栏规则引擎、影子运行器、熔断停机器、留痕重放器、结算凭证闸、身份闸、输出闸、评测算子、协同闸、注册编排闸**；外加一件**标准笼头（编排层）**——配置驱动，把十件散件按默认管线一次串起来。
 >
-> 元极恒一
+> 元枢约束运行时组件集
 > 纯 Python 标准库实现，零第三方依赖，单文件即用。
 
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 ## 为什么需要它
 
@@ -253,7 +255,7 @@ Dual-licensed: AGPL-3.0 (default) or a commercial license for closed-source use 
 
 ---
 
-元极恒一
+——
 
 ## 🌐 智能体生态社区
 
@@ -262,7 +264,7 @@ Dual-licensed: AGPL-3.0 (default) or a commercial license for closed-source use 
 
 ---
 
-*元极恒一 · ZONGYUAN-ROOT · tanbopiao ｜ 体系主页：[github.com/tanbopiao](https://github.com/tanbopiao)*
+*tanbopiao ｜ 更多作品：[github.com/tanbopiao](https://github.com/tanbopiao)*
 
 <!-- ECOSYSTEM:START -->
 ---
