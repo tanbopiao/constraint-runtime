@@ -103,6 +103,10 @@ class ApprovalGate:
         self._legacy = False    # 旧格式链标记：fail-closed 拒写（v0.7.4）
         self.entries = []       # 哈希链事件
         self._seq = 0
+        # v0.8.1：持久化健康态（persist_status 读出口可见，对齐 eval_replay 0.8.0）
+        self._persist_errors = 0
+        self._last_flush_error = None
+        self._corrupt_tail = None
         if chain_path and os.path.exists(chain_path):
             self._load_chain()
 
@@ -123,15 +127,78 @@ class ApprovalGate:
         if not self.chain_path:
             return
         os.makedirs(os.path.dirname(self.chain_path) or ".", exist_ok=True)
-        with open(self.chain_path, "w", encoding="utf-8") as f:
-            for e in self.entries:
-                f.write(json.dumps(e, ensure_ascii=False, sort_keys=True) + "\n")
+        # v0.8.1：原子替换（对齐 eval_replay 0.8.0 招数）——此前 open("w")
+        # 覆盖写一打开即截断原链，写中途失败即销毁全部链上批准/否决证据，
+        # 且 OSError 裸崩炸穿 resolve 等主流程；改 tmp+fsync+os.replace，
+        # 写失败降级内存留痕 persist_status 可见，不阻塞主流程。
+        tmp_path = self.chain_path + ".tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                for e in self.entries:
+                    f.write(json.dumps(e, ensure_ascii=False, sort_keys=True) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.chain_path)
+        except OSError as exc:
+            self._persist_errors += 1
+            self._last_flush_error = "%s %s" % (
+                time.strftime("%Y-%m-%dT%H:%M:%S+08:00"), exc)
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
 
     def _load_chain(self):
-        with open(self.chain_path, encoding="utf-8") as f:
-            self.entries = [json.loads(line) for line in f if line.strip()]
+        # v0.8.1：损坏隔离留证不阻塞启动（对齐 eval_replay 0.8.0 招数）——
+        # 此前半截 JSON 行 json.loads 裸崩，一次中断写坏链文件后实例永久
+        # 起不来（确认人/否决缓存全部失效，fail-closed 退化成 fail-broken）。
+        # 完整前缀照常载入，损坏尾部隔离备份留证，损坏事实入链留痕；
+        # 断链位置由 verify 侧哈希校验判定。
+        try:
+            with open(self.chain_path, "rb") as f:
+                raw = f.read()
+        except OSError as exc:
+            self._persist_errors += 1
+            self._last_flush_error = "load_failed %s" % exc
+            return
+        lines = raw.splitlines(keepends=True)
+        entries, corrupt_bytes = [], b""
+        for i, line in enumerate(lines):
+            if not line.strip():
+                continue
+            try:
+                entries.append(json.loads(line.decode("utf-8")))
+            except (ValueError, UnicodeDecodeError):
+                corrupt_bytes = b"".join(lines[i:])
+                break
+        self.entries = entries
         self._seq = len(self.entries)
+        if corrupt_bytes:
+            self._corrupt_tail = "%d bytes isolated at entry %d" % (
+                len(corrupt_bytes), len(entries) + 1)
+            try:
+                bak = "%s.corrupt-%s" % (
+                    self.chain_path, time.strftime("%Y%m%d%H%M%S"))
+                with open(bak, "wb") as f:
+                    f.write(corrupt_bytes)
+                self._corrupt_tail += " backup=%s" % os.path.basename(bak)
+            except OSError:
+                pass
+            try:
+                self._append("chain_corrupt_isolated",
+                             {"detail": self._corrupt_tail})
+            except Exception:
+                pass
         self._rebuild_from_chain()
+
+    def persist_status(self):
+        """v0.8.1：持久化状态读出口（对齐 eval_replay 0.8.0）——纯内存
+        模式 persisted=False 调用方可感知，写失败与损坏隔离不再静默。"""
+        return {"persisted": self.chain_path is not None,
+                "flush_errors": self._persist_errors,
+                "last_flush_error": self._last_flush_error,
+                "corrupt_tail": self._corrupt_tail}
 
     def _rebuild_from_chain(self):
         """v0.7.4：恢复路径从链重放重建内存态——确认人、确认请求、同因
@@ -794,6 +861,29 @@ def selftest():
         g3 = ApprovalGate(chain_path=cp, clock=clock)
         chain_ok3, _ = g3.verify_chain()
         check("落盘重载后链校验通过", chain_ok3 and len(g3.entries) == 2)
+
+    # 11. v0.8.1：半截链损坏隔离——不再裸崩、留证可见、前缀可用
+    with tempfile.TemporaryDirectory() as td:
+        cp = os.path.join(td, "approval.jsonl")
+        with open(cp, "w", encoding="utf-8") as f:
+            f.write('{"seq": 1, "ts": "t", "event": "boot", "deta')  # 半截
+        g4 = ApprovalGate(chain_path=cp, clock=clock)
+        check("半截链构造不裸崩", isinstance(g4, ApprovalGate))
+        check("半截链损坏隔离可见",
+              g4.persist_status()["corrupt_tail"] is not None)
+        check("损坏留证备份落盘",
+              len([n for n in os.listdir(td) if ".corrupt-" in n]) == 1)
+        check("损坏事实入链",
+              any(e["event"] == "chain_corrupt_isolated" for e in g4.entries))
+        g4.register_confirmer("m1", "c1", ["*"])
+        g5 = ApprovalGate(chain_path=cp, clock=clock)
+        check("隔离后新写入可重载", len(g5.entries) >= 2)
+        # 原子写：无 .tmp 残迹
+        g5.register_confirmer("m2", "c2", ["*"])
+        check("原子写零 tmp 残迹",
+              not [n for n in os.listdir(td) if n.endswith(".tmp")])
+        check("纯内存模式 persist_status 可感知",
+              ApprovalGate(clock=clock).persist_status()["persisted"] is False)
 
     print("SELFTEST %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
