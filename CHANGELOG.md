@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - 标准笼头（编排层）：配置驱动，把十件散件按默认管线一次串起来。
 - 社区标准件：CONTRIBUTING、CODE_OF_CONDUCT、SECURITY。
 
+## [0.8.4] - 2026-12-05
+
+### Fixed
+- 读出口浅引用泄漏两处（浅引用族第七落点）：①replay_ledger.events() 返回结构中 events[].event 直接引用内部条目的 event dict，调用方原地私改即毒化内存链——verify_chain() 哈希错位报篡改（无辜改写与真实攻击不可分辨）、replay() 复算被污染；②coord_gate.recall() 的 entries 直接是内部 mids 条目 dict 引用，私改 confidence 即伪造高置信翻转自动仲裁、私改 status 即绕过重开闸层级闸。两处统一 copy.deepcopy 快照出户，复现 6/6→0/6，全量 selftest 全绿（协同闸 60/60 含新增回归 3 例，台账自测含新增回归 3 例）。
+
 ## [0.8.3] - 2026-12-05
 
 ### Fixed

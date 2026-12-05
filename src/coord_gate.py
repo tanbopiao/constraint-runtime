@@ -499,7 +499,10 @@ class CoordGate:
                 continue
             if e["status"] == self.SUPERSEDED:
                 continue                                    # 保留不删，不召回
-            out.append(e)
+            # v0.8.4：条目深拷贝快照出户——此前直接返回内部 mids 条目
+            # 引用（读出口浅引用族第七落点），调用方私改返回值即毒化
+            # 内存条目视图：伪造高置信翻转仲裁、私改 status 绕过重开闸。
+            out.append(copy.deepcopy(e))
             if e["status"] == self.PENDING:
                 notices.append({"notice": "pending_conflict", "mid": e["mid"]})
             for old in e["enriches"]:
@@ -885,6 +888,25 @@ def selftest():
           if e["event"] == "write" and e["detail"].get("mid") == mval][0]
     check("引用入链_磁盘内容与哈希一致",
           ev["detail"]["value"] == {"amount": 1})
+
+    # 0.8.4 回归：召回读出口浅引用泄漏——recall 返回的条目须与内部
+    # mids 脱钩，私改返回值不得毒化仲裁与重开语义（读出口浅引用族
+    # 第七落点，与 replay_ledger.events() 同批收口）。
+    gr = CoordGate()
+    ma, _ = gr.write("gA", "s", "p", "v1", 0.4, "trusted_tool", "a1")
+    mb, _ = gr.write("gA", "s", "p", "v2", 0.1, "trusted_tool", "a2")
+    snap_entry = gr.recall("gA")["entries"][0]
+    check("召回条目与内部视图脱钩（非同一引用）",
+          snap_entry is not gr.mids[ma])
+    snap_mb = [e for e in gr.recall("gA")["entries"] if e["mid"] == mb][0]
+    snap_entry["confidence"] = 0.99          # 伪造高置信
+    receipt, verdict = gr.arbitrate(ma, mb, "auto", "arbiter")
+    check("私改召回快照不翻转仲裁（真值 0.4 仍胜 0.1）",
+          verdict == "superseded" and receipt["superseded"] == mb)
+    snap_mb["status"] = gr.ACTIVE            # 伪造仲裁淘汰回滚（旧快照）
+    check("私改召回快照 status 不绕过重开闸",
+          gr.reopen(mb, "ev", by="x", evidence_tier="trusted_tool")
+          == (False, "evidence_tier_insufficient"))
 
     # 汇总
     passed = sum(1 for _, c in results if c)

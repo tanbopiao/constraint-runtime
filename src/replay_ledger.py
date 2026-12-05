@@ -37,6 +37,7 @@ CLI 自检：
     replay_ledger.py selftest
 """
 
+import copy
 import hashlib
 import json
 import os
@@ -94,7 +95,11 @@ class ReplayLedger:
                 "kinds": stats,
                 "matched": len(matched),
                 "events": [{"seq": e["seq"], "ts": e["ts"],
-                            "event": e["event"],
+                            # v0.8.4：event 深拷贝快照出户——此前直接引用内部
+                            # 条目的 event dict（读出口浅引用族第七落点），
+                            # 调用方私改返回值即毒化内存链，verify_chain
+                            # 报篡改且与真实攻击不可分辨。
+                            "event": copy.deepcopy(e["event"]),
                             "decision": e["verdict"].get("decision")
                             if isinstance(e["verdict"], dict) else e["verdict"]}
                            for e in window]}
@@ -204,6 +209,21 @@ def selftest():
         ev_empty = ReplayLedger().events()
         check("空台账读出口零噪音（total 0 不报错）",
               ev_empty["total_entries"] == 0 and ev_empty["events"] == [])
+
+        # 0.8.4 回归：读出口浅引用泄漏——events() 返回的 event 须与内部
+        # 条目脱钩，私改返回值不得毒化内存链（读出口浅引用族第七落点）
+        led3 = ReplayLedger()
+        led3.append({"action": "delete", "target": "x"}, {"decision": "deny"})
+        snap = led3.events()["events"][0]["event"]
+        check("读出口 event 与内部条目脱钩（非同一引用）",
+              snap is not led3.entries[0]["event"])
+        snap["action"] = "read"
+        chain_ok3, _ = led3.verify_chain()
+        check("私改读出口返回值不毒化内存链", chain_ok3)
+        rep3 = led3.replay(type("E", (), {"evaluate": staticmethod(
+            lambda ev: {"decision": "deny" if ev.get("action") == "delete"
+                        else "allow"})})())
+        check("私改读出口返回值不污染复算", rep3["reproducible"])
 
     print("SELFTEST %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
