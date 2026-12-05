@@ -55,15 +55,77 @@ class ReplayLedger:
     def __init__(self, path=None):
         self.path = path
         self.entries = []
+        # v0.8.7：持久化健康态（persist_status 读出口可见，对齐 eval_replay
+        # 0.8.0 / registry_gate 0.8.2 同族口径）
+        self._persist_errors = 0
+        self._last_flush_error = None
+        self._corrupt_tail = None
         if path and os.path.exists(path):
             self._load()
 
     def _load(self):
-        with open(self.path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    self.entries.append(json.loads(line))
+        # v0.8.7：损坏隔离留证不阻塞启动（对齐 eval_replay 0.8.2 /
+        # registry_gate 0.8.2 同族修法）——此前半截 JSON 行 json.loads
+        # 裸崩，一次中断写坏链文件后实例永久起不来（fail-closed 退化成
+        # fail-broken）。完整前缀照常载入，损坏尾部隔离备份留证并原子
+        # 摘除（本件落盘为追加写，不摘除则坏字节永驻文件、每次重启重复
+        # 隔离且坏尾之后的合法条目反复被弃）；损坏事实入链留痕，断链
+        # 位置由 verify_chain 判定。
+        try:
+            with open(self.path, "rb") as f:
+                raw = f.read()
+        except OSError as exc:
+            self._persist_errors += 1
+            self._last_flush_error = "load_failed %s" % exc
+            return
+        lines = raw.splitlines(keepends=True)
+        entries, corrupt_bytes, good_lines = [], b"", []
+        for i, line in enumerate(lines):
+            if not line.strip():
+                continue
+            try:
+                entries.append(json.loads(line.decode("utf-8")))
+                good_lines.append(line)
+            except (ValueError, UnicodeDecodeError):
+                corrupt_bytes = b"".join(lines[i:])
+                break
+        self.entries = entries
+        if corrupt_bytes:
+            self._corrupt_tail = "%d bytes isolated at entry %d" % (
+                len(corrupt_bytes), len(entries) + 1)
+            try:
+                bak = "%s.corrupt-%s" % (
+                    self.path, time.strftime("%Y%m%d%H%M%S"))
+                with open(bak, "wb") as f:
+                    f.write(corrupt_bytes)
+                self._corrupt_tail += " backup=%s" % os.path.basename(bak)
+            except OSError:
+                pass
+            # 原子摘除坏尾：文件重写为完整前缀，此后追加写不受坏字节影响
+            try:
+                tmp_path = self.path + ".tmp"
+                with open(tmp_path, "wb") as f:
+                    f.writelines(good_lines)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, self.path)
+            except OSError as exc:
+                self._persist_errors += 1
+                self._last_flush_error = "corrupt_tail_rewrite_failed %s" % exc
+            try:
+                self.append({"chain_corrupt_isolated":
+                             {"detail": self._corrupt_tail}},
+                            {"decision": "isolated"})
+            except Exception:
+                pass
+
+    def persist_status(self):
+        """v0.8.7：持久化健康态读出口（对齐 eval_replay 0.8.0）——纯内存
+        读取，不产生任何写操作。"""
+        return {"path": self.path,
+                "persist_errors": self._persist_errors,
+                "last_flush_error": self._last_flush_error,
+                "corrupt_tail": self._corrupt_tail}
 
     def append(self, event, verdict, ts=None):
         """追加一条判定留痕；返回条目哈希。"""
@@ -81,8 +143,17 @@ class ReplayLedger:
                  "verdict": verdict, "prev": prev, "hash": h}
         self.entries.append(entry)
         if self.path:
-            with open(self.path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            # v0.8.7：写失败降级内存留痕不阻塞主流程（对齐 eval_replay
+            # 0.8.0 招数）——此前 OSError（路径失效/权限变化/介质故障）
+            # 裸崩炸穿调用方主流程；条目仍在内存链上，persist_status
+            # 读出口可见降级事实。
+            try:
+                with open(self.path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            except OSError as exc:
+                self._persist_errors += 1
+                self._last_flush_error = "%s %s" % (
+                    time.strftime("%Y-%m-%dT%H:%M:%S+08:00"), exc)
         return h
 
     def events(self, kind=None, limit=20):
@@ -248,6 +319,52 @@ def selftest():
         check("append入参私改不毒化条目内容",
               led4.entries[0]["event"]["action"] == "delete"
               and led4.entries[0]["verdict"]["decision"] == "deny")
+
+        # 0.8.7 回归：损坏隔离留证不阻塞启动——半截 JSON 行此前令构造
+        # 裸崩（同族修法 eval_replay 0.8.2 / registry_gate 0.8.2，
+        # 本件漏网），完整前缀照常载入、坏尾隔离备份留证、原子摘除。
+        lp5 = os.path.join(td, "ledger5.jsonl")
+        led5 = ReplayLedger(lp5)
+        led5.append({"action": "delete", "target": "x"}, {"decision": "deny"})
+        led5.append({"action": "read", "target": "y"}, {"decision": "allow"})
+        with open(lp5, "r", encoding="utf-8") as f:
+            raw5 = f.read()
+        lines5 = raw5.rstrip("\n").split("\n")
+        with open(lp5, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines5[:-1]) + "\n" + lines5[-1][:20])
+        led5r = ReplayLedger(lp5)                      # 修复前此处 JSONDecodeError
+        check("半截链不阻塞启动（完整前缀照常载入＋隔离事件入链）",
+              len(led5r.entries) == 2
+              and led5r.entries[0]["event"]["action"] == "delete"
+              and "chain_corrupt_isolated" in led5r.entries[1]["event"])
+        check("坏尾隔离留证 persist_status 可见",
+              led5r.persist_status()["corrupt_tail"] is not None
+              and "backup=" in led5r.persist_status()["corrupt_tail"])
+        ok5, _ = led5r.verify_chain()
+        check("隔离后内存链校验通过", ok5)
+        check("损坏事实入链留痕",
+              any("chain_corrupt_isolated" in e["event"] for e in led5r.entries))
+        with open(lp5, "rb") as f:
+            on_disk5 = f.read()
+        check("坏尾原子摘除（磁盘不再含坏字节）",
+              b"\xff" not in on_disk5
+              and on_disk5.decode("utf-8").rstrip("\n").split("\n").__len__()
+              == len(led5r.entries))
+        led5r.append({"action": "audit"}, {"decision": "allow"})
+        ok5b, _ = ReplayLedger(lp5).verify_chain()
+        check("摘除后追加写恢复正常且重启可验", ok5b)
+
+        # 0.8.7 回归：写失败降级内存留痕不阻塞主流程——OSError 此前
+        # 裸崩炸穿调用方（对齐 eval_replay 0.8.0 招数）。
+        led6 = ReplayLedger()                          # 构造不落盘
+        led6.path = os.path.join(td)                   # path 指向目录必 OSError
+        h6 = led6.append({"action": "delete"}, {"decision": "deny"})
+        check("写失败不裸崩、条目仍在内存链", bool(h6) and len(led6.entries) == 1)
+        check("写失败 persist_status 可见",
+              led6.persist_status()["persist_errors"] == 1
+              and led6.persist_status()["last_flush_error"] is not None)
+        ok6, _ = led6.verify_chain()
+        check("写失败后内存链仍可校验", ok6)
 
     print("SELFTEST %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1

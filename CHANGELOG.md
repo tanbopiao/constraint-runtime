@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - 标准笼头（编排层）：配置驱动，把十件散件按默认管线一次串起来。
 - 社区标准件：CONTRIBUTING、CODE_OF_CONDUCT、SECURITY。
 
+## [0.8.7] - 2026-12-06
+
+### Fixed
+- 留痕重放器持久化健壮性两处（损坏隔离族漏网落点）：①`_load` 对半截 JSON 行裸崩 `JSONDecodeError`——进程中断写坏链文件（追加写无原子替换，末行截断可发生）后实例永久起不来，fail-closed 退化成 fail-broken；同族修法 eval_replay 0.8.2 / registry_gate 0.8.2 均已修，本件为漏网。修法对齐同族：完整前缀照常载入，损坏尾部隔离备份留证（`*.corrupt-<时间戳>`）并原子摘除（本件落盘为追加写，不摘除则坏字节永驻文件、每次重启重复隔离且坏尾之后的合法条目反复被弃），损坏事实以 `chain_corrupt_isolated` 入链留痕，断链位置由 verify_chain 判定；②`append` 落盘 OSError（路径失效/权限变化/介质故障）裸崩炸穿调用方主流程，对齐 eval_replay 0.8.0 招数降级内存留痕不阻塞，条目仍在内存链上。新增 `persist_status()` 持久化健康态读出口（对齐 eval_replay 0.8.0 口径）。复现 2/2→0/2，全组件 selftest 全绿（台账自测含新增回归 8 例）。
+
 ## [0.8.6] - 2026-12-06
 
 ### Fixed
