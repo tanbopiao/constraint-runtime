@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - 标准笼头（编排层）：配置驱动，把十件散件按默认管线一次串起来。
 - 社区标准件：CONTRIBUTING、CODE_OF_CONDUCT、SECURITY。
 
+## [0.8.5] - 2026-12-05
+
+### Fixed
+- 入参侧浅引用泄漏两处（浅引用族第九落点）：①coord_gate.write 的 value/subject/predicate/source_agent 按调用方引用存入 mids 内存条目（_append 已于 0.8.3 深拷贝，但内存条目仍持调用方引用），写入后原地私改即令内存态与链上快照分歧、classify 互斥判定与写侧预检被入参私改翻转；②replay_ledger.append 的 event/verdict 按调用方引用存入链上条目，哈希按当时内容计算，追加后原地私改即令内存验链报篡改、下一次落盘把改写内容冲上盘致磁盘链哈希与内容永久错位。两处入参即 copy.deepcopy 快照脱钩，复现 4/4→0/4，全量 selftest 全绿（协同闸 64/64、台账自测含新增回归 4 例）。
+
 ## [0.8.4] - 2026-12-05
 
 ### Fixed

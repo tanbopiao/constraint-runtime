@@ -310,6 +310,15 @@ class CoordGate:
         if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) \
                 or not math.isfinite(confidence) or not (0.0 <= confidence <= 1.0):
             return None, "invalid_confidence"
+        # v0.8.5：入参侧浅引用收口（浅引用族第九落点，对齐 _append 0.8.3
+        # 同族修法）——value/subject/predicate 等调用方对象此前按引用存入
+        # mids 内存条目，写入后原地私改即令内存态与链上快照分歧，classify
+        # 互斥判定与写侧预检被入参私改翻转。入参即快照脱钩。
+        group_id = copy.deepcopy(group_id)
+        subject = copy.deepcopy(subject)
+        predicate = copy.deepcopy(predicate)
+        value = copy.deepcopy(value)
+        source_agent = copy.deepcopy(source_agent)
         mid = "m%d" % (len(self.mids) + 1)
         entry = {"mid": mid, "group": group_id, "subject": subject,
                  "predicate": predicate, "value": value,
@@ -907,6 +916,26 @@ def selftest():
     check("私改召回快照 status 不绕过重开闸",
           gr.reopen(mb, "ev", by="x", evidence_tier="trusted_tool")
           == (False, "evidence_tier_insufficient"))
+
+    # 0.8.5 回归：入参侧浅引用收口——write 的 value 按引用存入 mids
+    # 内存条目，写入后原地私改即令内存态与链上快照分歧、classify 互斥
+    # 判定被翻转（浅引用族第九落点，与 _append 0.8.3 同族）。
+    gw = CoordGate()
+    v1 = {"text": "方案甲", "rev": 1}
+    v2 = {"text": "方案乙", "rev": 1}
+    mw1, _ = gw.write("gW", "s", "p", v1, 0.9, "trusted_tool", "a1")
+    mw2, _ = gw.write("gW", "s", "p", v2, 0.6, "trusted_tool", "a2")
+    chain_v = [e for e in gw.entries if e["event"] == "write"][0]["detail"]["value"]
+    v1["text"] = "方案丙（篡改）"                     # 写入后原地私改同一引用
+    check("write入参value与内存条目脱钩（非同一引用）",
+          gw.mids[mw1]["value"] is not v1)
+    check("write入参私改不毒化内存态",
+          gw.mids[mw1]["value"]["text"] == "方案甲")
+    check("write入参私改不毒化链上快照", chain_v["text"] == "方案甲")
+    v2["text"] = "方案丙（篡改）"
+    cw, why_cw = gw.classify(mw1, mw2, "CONFLICT", "judge1")
+    check("入参私改不翻转classify互斥判定",
+          cw and why_cw == "recorded")
 
     # 汇总
     passed = sum(1 for _, c in results if c)

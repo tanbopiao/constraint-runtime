@@ -67,6 +67,12 @@ class ReplayLedger:
 
     def append(self, event, verdict, ts=None):
         """追加一条判定留痕；返回条目哈希。"""
+        # v0.8.5：入参侧浅引用收口（浅引用族第九落点，对齐 coord_gate
+        # 0.8.3 同族修法）——event/verdict 若携带调用方对象引用，哈希按
+        # 当时内容计算，调用方追加后原地私改即令内存验链报篡改，且下一次
+        # 落盘把改写内容冲上盘致磁盘链哈希与内容永久错位。入参即快照脱钩。
+        event = copy.deepcopy(event)
+        verdict = copy.deepcopy(verdict)
         seq = len(self.entries)
         ts = ts if ts is not None else time.time()
         prev = self.entries[-1]["hash"] if self.entries else "GENESIS"
@@ -224,6 +230,24 @@ def selftest():
             lambda ev: {"decision": "deny" if ev.get("action") == "delete"
                         else "allow"})})())
         check("私改读出口返回值不污染复算", rep3["reproducible"])
+
+        # 0.8.5 回归：入参侧浅引用收口——append 的 event/verdict 按引用
+        # 入链上条目，追加后原地私改即令内存验链报篡改、落盘内容与哈希
+        # 永久错位（浅引用族第九落点，与 coord_gate 0.8.3 同族）。
+        led4 = ReplayLedger()
+        v_in = {"action": "delete", "target": "x"}
+        v_verdict = {"decision": "deny"}
+        led4.append(v_in, v_verdict)
+        v_in["action"] = "read"                      # 追加后原地私改同一引用
+        v_verdict["decision"] = "allow（篡改）"
+        check("append入参与链上条目脱钩（非同一引用）",
+              led4.entries[0]["event"] is not v_in
+              and led4.entries[0]["verdict"] is not v_verdict)
+        chain_ok4, _ = led4.verify_chain()
+        check("append入参私改不毒化内存链", chain_ok4)
+        check("append入参私改不毒化条目内容",
+              led4.entries[0]["event"]["action"] == "delete"
+              and led4.entries[0]["verdict"]["decision"] == "deny")
 
     print("SELFTEST %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
