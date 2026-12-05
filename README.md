@@ -251,7 +251,7 @@ verdict = engine.evaluate({
 
 ## License
 
-Dual-licensed: Apache-2.0 (default) or a commercial license for closed-source use — see [DUAL-LICENSE.md](DUAL-LICENSE.md).
+Licensed under [Apache-2.0](LICENSE) — free for commercial and closed-source use with attribution.
 
 ---
 
