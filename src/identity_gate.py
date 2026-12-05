@@ -73,6 +73,10 @@ class IdentityGate:
         self.agents = {}     # agent_id -> {"fp": hex, "perms": set, "revoked": bool}
         self._used_nonce = set()
         self._legacy = False    # 旧格式链标记：fail-closed 拒写（v0.7.5）
+        # v0.8.2：持久化健康态（persist_status 读出口可见，对齐 approval_gate 0.8.1）
+        self._persist_errors = 0
+        self._last_flush_error = None
+        self._corrupt_tail = None
         if chain_path and os.path.exists(chain_path):
             self._load_chain()
 
@@ -93,13 +97,76 @@ class IdentityGate:
         if not self.chain_path:
             return
         os.makedirs(os.path.dirname(self.chain_path) or ".", exist_ok=True)
-        with open(self.chain_path, "w", encoding="utf-8") as f:
-            for e in self.entries:
-                f.write(json.dumps(e, ensure_ascii=False, sort_keys=True) + "\n")
+        # v0.8.2：原子替换（对齐 approval_gate 0.8.1 招数）——此前 open("w")
+        # 覆盖写一打开即截断原链，写中途失败即销毁全部链上证据，且 OSError
+        # 裸崩炸穿主流程；改 tmp+fsync+os.replace，写失败降级内存留痕
+        # persist_status 可见，不阻塞主流程。
+        tmp_path = self.chain_path + ".tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                for e in self.entries:
+                    f.write(json.dumps(e, ensure_ascii=False, sort_keys=True) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.chain_path)
+        except OSError as exc:
+            self._persist_errors += 1
+            self._last_flush_error = "%s %s" % (
+                time.strftime("%Y-%m-%dT%H:%M:%S+08:00"), exc)
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
 
     def _load_chain(self):
-        with open(self.chain_path, encoding="utf-8") as f:
-            self.entries = [json.loads(line) for line in f if line.strip()]
+        # v0.8.2：损坏隔离留证不阻塞启动（对齐 approval_gate 0.8.1 招数）——
+        # 此前半截 JSON 行 json.loads 裸崩，一次中断写坏链文件后实例永久
+        # 起不来。完整前缀照常载入，损坏尾部隔离备份留证，损坏事实入链
+        # 留痕；断链位置由 verify_chain 侧哈希校验判定。
+        try:
+            with open(self.chain_path, "rb") as f:
+                raw = f.read()
+        except OSError as exc:
+            self._persist_errors += 1
+            self._last_flush_error = "load_failed %s" % exc
+            return
+        lines = raw.splitlines(keepends=True)
+        entries, corrupt_bytes = [], b""
+        for i, line in enumerate(lines):
+            if not line.strip():
+                continue
+            try:
+                entries.append(json.loads(line.decode("utf-8")))
+            except (ValueError, UnicodeDecodeError):
+                corrupt_bytes = b"".join(lines[i:])
+                break
+        self.entries = entries
+        if corrupt_bytes:
+            self._corrupt_tail = "%d bytes isolated at entry %d" % (
+                len(corrupt_bytes), len(entries) + 1)
+            try:
+                bak = "%s.corrupt-%s" % (
+                    self.chain_path, time.strftime("%Y%m%d%H%M%S"))
+                with open(bak, "wb") as f:
+                    f.write(corrupt_bytes)
+                self._corrupt_tail += " backup=%s" % os.path.basename(bak)
+            except OSError:
+                pass
+            try:
+                self._append("chain_corrupt_isolated",
+                             {"detail": self._corrupt_tail})
+            except Exception:
+                pass
+        self._rebuild_from_chain()
+
+    def persist_status(self):
+        """v0.8.2：持久化状态读出口（对齐 approval_gate 0.8.1）——纯内存
+        模式 persisted=False 调用方可感知，写失败与损坏隔离不再静默。"""
+        return {"persisted": self.chain_path is not None,
+                "flush_errors": self._persist_errors,
+                "last_flush_error": self._last_flush_error,
+                "corrupt_tail": self._corrupt_tail}
         self._rebuild_from_chain()
 
     def _rebuild_from_chain(self):
@@ -362,6 +429,35 @@ def selftest():
     g = IdentityGate()
     ok, why = g.register("a11", "s11", ["read", 3])
     check("perms 非字符串元素拒绝", (not ok) and why == "perms_must_be_string_collection")
+
+    # N v0.8.2：覆盖写零防线＋半截链损坏隔离——不再销毁原链、不再裸崩
+    import tempfile as _tf832
+    with _tf832.TemporaryDirectory() as td:
+        cp = os.path.join(td, "chain.jsonl")
+        g4 = IdentityGate(chain_path=cp)
+        g4.register("a1", "pw", ["read"])
+        original = open(cp, encoding="utf-8").read()
+        cp2 = os.path.join(td, "half.jsonl")
+        with open(cp2, "w", encoding="utf-8") as f:
+            f.write(original + '{"seq": 9, "ha')  # 半截行
+        g5 = IdentityGate(chain_path=cp2)
+        check("半截链构造不裸崩", isinstance(g5, IdentityGate))
+        check("半截链损坏隔离可见",
+              g5.persist_status()["corrupt_tail"] is not None)
+        check("损坏留证备份落盘",
+              len([n for n in os.listdir(td) if ".corrupt-" in n]) == 1)
+        check("损坏事实入链",
+              any(e["event"] == "chain_corrupt_isolated" for e in g5.entries))
+        check("完整前缀照常载入", len(g5.entries) >= 1)
+        g5.register("a2", "pw2", ["write"])
+        check("隔离后新写入可重载",
+              IdentityGate(chain_path=cp2).verify_chain()[0])
+        check("原子写零 tmp 残迹",
+              not [n for n in os.listdir(td) if n.endswith(".tmp")])
+        check("纯内存模式 persist_status 可感知",
+              IdentityGate().persist_status()["persisted"] is False)
+        check("落盘重载后链校验通过",
+              IdentityGate(chain_path=cp).verify_chain()[0])
 
     passed = sum(1 for _, c in results if c)
     for name, cond in results:

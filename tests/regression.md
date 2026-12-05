@@ -7,6 +7,7 @@
 
 | 日期 | 缺陷 | 固化位置 | 用例 |
 | --- | --- | --- | --- |
+| 2026-12-05 | 输出/身份/登记/结算四闸：链文件覆盖写零防线＋损坏链装载裸崩（复制散布漏修：0.8.0 修评测算子、0.8.1 修确认/协同闸，同族防线未同步到其余四链闸）——_flush open("w") 覆盖写一打开即截断原链，写中途失败即销毁全部链上证据且 OSError 裸崩；_load_chain 半截 JSON 行 json.loads 裸崩，实例永久起不来（改 tmp+fsync+os.replace 原子替换＋写失败降级内存留痕＋逐行解析损坏隔离：前缀载入＋尾部备份留证＋损坏事实入链＋persist_status 读出口，0.8.2，四闸同批封堵） | src/output_gate.py、src/identity_gate.py、src/registry_gate.py、src/settlement_receipt_gate.py selftest 末组 | 半截链构造不裸崩／损坏隔离可见／备份落盘／损坏事实入链／完整前缀载入／隔离后可写可重载／原子写零 tmp 残迹／纯内存模式 persisted=False 可感知 |
 | 2026-12-05 | 确认闸：链文件覆盖写零防线＋损坏链装载裸崩（0.8.0 只修了评测算子，同族在确认闸漏修）——_flush open("w") 覆盖写一打开即截断原链，写中途失败即销毁全部批准/否决证据且 OSError 裸崩炸穿主流程；_load_chain 半截 JSON 行 json.loads 裸崩，一次中断写坏链文件后实例永久起不来，确认人/否决缓存全部失效（改 tmp+fsync+os.replace 原子替换＋写失败降级内存留痕＋逐行解析损坏隔离：前缀载入＋尾部备份留证＋损坏事实入链＋新增 persist_status 读出口，0.8.1） | src/approval_gate.py selftest 第 11 组 | 半截链构造不裸崩／损坏隔离可见／备份落盘／损坏事实入链／隔离后新写入可重载／原子写零 tmp 残迹／纯内存模式 persisted=False 可感知 |
 | 2026-12-05 | 协同闸：链文件覆盖写零防线＋损坏链装载裸崩（与确认闸同族，0.8.0 漏修）——_flush 覆盖写销毁条目视图/否决终局证据且裸崩炸穿 write 主流程；_load_chain 半截 JSON 裸崩致实例永久起不来，条目视图/同因缓存/白名单全部失效（改原子替换＋写失败降级＋损坏隔离留证＋persist_status 读出口，0.8.1） | src/coord_gate.py selftest 第 22 组 | 损坏链装载不裸崩／损坏隔离可见／备份落盘／损坏事实入链／隔离后可写可重载／原子写零 tmp 残迹／纯内存模式 persisted=False 可感知 |
 | 2026-12-05 | 评测算子：链文件覆盖写零防线——open("w") 一打开即截断原链，写中途失败即销毁全部链上证据且 OSError 裸崩炸穿主流程（改 tmp+fsync+os.replace 原子替换，写失败降级内存留痕） | src/eval_replay.py selftest 第 18 组 | 写失败不裸崩／原链证据完好／persist_status 可见／锚定态保留防重锚定 |
