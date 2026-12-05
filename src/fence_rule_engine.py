@@ -60,6 +60,7 @@ CLI 自检：
 """
 
 import json
+import math
 import os
 import re
 import sys
@@ -114,13 +115,22 @@ def _dig(obj, path):
 def _eval_condition(cond, event):
     """单条件求值；求值异常向上抛，由规则层捕获转 fail-closed。
     字段缺失（None）视为不命中——缺字段是正常业务状态，不是规则损坏；
-    未知算子、规则包结构错误仍按 fail-closed 处理。"""
+    未知算子、规则包结构错误仍按 fail-closed 处理。
+    v0.8.6：非有限数值（NaN/Inf）拒绝参与算子求值——NaN 与任何阈值
+    比较恒为 False，守护规则被静默放行（fail-open）；Inf 则被当合法
+    超限值触发拦截，两者都让阈值判据失真。NaN 经标准 json 序列化
+    往返仍是 NaN，可经事件载荷远程投递。非有限数值按求值异常处理，
+    入 errors 走 fail-closed 顶格（对齐招数库 NaN 哨兵族口径）。"""
     op = cond["op"]
     if op not in _OPS:
         raise ValueError("unknown op: %s" % op)
     actual = _dig(event, cond.get("field", ""))
     if actual is None and op not in ("exists", "not_exists"):
         return False
+    if isinstance(actual, float) and not math.isfinite(actual):
+        raise ValueError(
+            "non-finite numeric (NaN/Inf) in condition field %r"
+            % cond.get("field", ""))
     return _OPS[op](actual, cond.get("value"))
 
 
@@ -379,6 +389,22 @@ def selftest():
             check("风险档乱标装配即拒", False)
         except ValueError:
             check("风险档乱标装配即拒", True)
+
+        # 0.8.6 回归：NaN/Inf 非有限数值阈值绕过（fail-open）收口
+        v = eng.evaluate({"fields": {"amount": float("nan")}})
+        check("NaN 绕过阈值比较 → FAIL_CLOSED（不再静默放行）",
+              v["decision"] == "FAIL_CLOSED" and len(v["errors"]) == 1)
+        v = eng.evaluate({"fields": {"amount": float("inf")}})
+        check("Inf 被当合法超限 → FAIL_CLOSED（不再误 BLOCK）",
+              v["decision"] == "FAIL_CLOSED")
+        nan_event = json.loads(json.dumps({"fields": {"amount": float("nan")}}))
+        v = eng.evaluate(nan_event)
+        check("NaN 经 JSON 往返投递 → 仍 FAIL_CLOSED",
+              v["decision"] == "FAIL_CLOSED")
+        v = eng.evaluate({"fields": {"amount": 5000}})
+        check("防线不误伤：正常超限仍 BLOCK", v["decision"] == "BLOCK")
+        v = eng.evaluate({"fields": {"amount": 100}})
+        check("防线不误伤：正常小额仍 PASS", v["decision"] == "PASS")
 
     print("SELFTEST %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1

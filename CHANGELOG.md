@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - 标准笼头（编排层）：配置驱动，把十件散件按默认管线一次串起来。
 - 社区标准件：CONTRIBUTING、CODE_OF_CONDUCT、SECURITY。
 
+## [0.8.6] - 2026-12-06
+
+### Fixed
+- 阈值算子非有限数值绕过（NaN 哨兵值族新落点）：fence_rule_engine 的 `_eval_condition` 对 `>`/`>=`/`<`/`<=`/`==`/`!=` 阈值算子无有限性校验——NaN 与任何阈值比较恒为 False，守护规则被静默放行（fail-open）；Inf 则被当合法超限值触发拦截，两者都让阈值判据失真。NaN 经标准 json 序列化往返仍是 NaN，可经事件载荷远程投递。修法：算子分发前加闸，非有限数值（`math.isfinite` 为假）按求值异常 raise，由 evaluate 既有 except 捕获入 errors 走 FAIL_CLOSED 顶格（fail_closed 默认开），对齐招数库「NaN 哨兵值绕过阈值比较」条目口径。复现 3/3→0/3，全量 selftest 全绿（围栏引擎含新增回归 5 例：NaN 拒绝、Inf 拒绝、JSON 往返投递仍拒、正常超限仍 BLOCK、正常小额仍 PASS）。
+
 ## [0.8.5] - 2026-12-05
 
 ### Fixed
