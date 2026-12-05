@@ -308,6 +308,8 @@ class RuntimeHarness:
         （taken_over）；RESTORED/AUDITED 后再次熔断自动回退 TAKEN_OVER。
         """
         trace = []
+        # v0.8.8 归因探针：本次放行是否 HALF_OPEN 探针（breaker 段落更新）
+        probe_admission = False
         verdict = {"decision": "DENY", "stage": None, "reason": None,
                    "fence": None, "channel": None,
                    "trace": trace, "harness": HARNESS_VERSION}
@@ -323,7 +325,12 @@ class RuntimeHarness:
             self._processed += 1
             if decision == "ALLOW":
                 self._allowed += 1
-                self.breaker.record_success()
+                # v0.8.8 归因探针：探针放行的成功回执走归因通道，普通
+                # 放行走老接口（HALF_OPEN 期间老接口回执只计陈旧）
+                if probe_admission:
+                    self.breaker.probe_verdict(True)
+                else:
+                    self.breaker.record_success()
             else:
                 self._denied += 1
             return verdict
@@ -363,6 +370,10 @@ class RuntimeHarness:
                     trace.append({"stage": "breaker", "ok": False,
                                   "state": self.breaker.state})
                     return finish("breaker", "breaker_" + self.breaker.state.lower())
+                # v0.8.8 归因探针：本次放行若即 HALF_OPEN 探针，回执须走
+                # probe_verdict（finish/异常路径按此分流），防止陈旧在飞
+                # 回执经老接口劫持探针判定。
+                probe_admission = self.breaker.last_admission_probe
 
             # 3. 结算（可选）：认领即签发
             receipt = None
@@ -378,7 +389,10 @@ class RuntimeHarness:
                 if self.engine is None:
                     if self._rules_error is not None:
                         # 规则包损坏：fail-closed，宁可停机
-                        self.breaker.record_failure("fence_rules_broken")
+                        # v0.8.8 归因探针：探针放行的失败回执走归因通道
+                        (self.breaker.probe_verdict(False, "fence_rules_broken")
+                         if probe_admission
+                         else self.breaker.record_failure("fence_rules_broken"))
                         trace.append({"stage": "fence", "decision": "FAIL_CLOSED"})
                         return finish("fence", "fail_closed")
                     # 未配置规则包：本笼头选择不设围栏，跳过该段
@@ -390,7 +404,9 @@ class RuntimeHarness:
                     trace.append({"stage": "fence", "decision": decision})
                     if decision == "FAIL_CLOSED":
                         # 系统带病：喂熔断，宁可停机
-                        self.breaker.record_failure("fence_fail_closed")
+                        (self.breaker.probe_verdict(False, "fence_fail_closed")
+                         if probe_admission
+                         else self.breaker.record_failure("fence_fail_closed"))
                         return finish("fence", "fail_closed")
                     if decision == "BLOCK":
                         # 制度在起作用：拦截是成功，不是故障
@@ -486,7 +502,10 @@ class RuntimeHarness:
 
             return finish("done", "allowed", decision="ALLOW")
         except Exception as exc:  # 管线内部异常：fail-closed
-            self.breaker.record_failure("harness_exception")
+            # v0.8.8 归因探针：探针放行后管线异常 = 探针失败，走归因通道
+            (self.breaker.probe_verdict(False, "harness_exception")
+             if probe_admission
+             else self.breaker.record_failure("harness_exception"))
             return finish("exception", "error:%s" % exc)
 
     # ---------- 接管恢复状态机（v0.7.0，AIIA 预对标缺口 #3） ----------

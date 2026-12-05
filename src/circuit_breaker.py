@@ -26,7 +26,7 @@
     OPEN（冷却中，全部拒绝）
       → 冷却期满 → HALF_OPEN（试探：放行一次探针）
     HALF_OPEN
-      → 探针成功 → CLOSED；探针失败 → 回 OPEN（重新冷却）
+      → 探针成功（probe_verdict(True)）→ CLOSED；探针失败（probe_verdict(False)）→ 回 OPEN（重新冷却）
 
 用法：
     from circuit_breaker import CircuitBreaker
@@ -34,7 +34,20 @@
                         max_failure_rate=0.5, cooldown_seconds=60)
     if cb.allow():
         ... 执行 ...
-        cb.record_success() 或 cb.record_failure("原因")
+        # v0.8.8 归因探针：本次放行若是 HALF_OPEN 探针，回执必须走
+        # probe_verdict；普通回执走 record_success / record_failure。
+        if cb.last_admission_probe:
+            cb.probe_verdict(success=True)
+        else:
+            cb.record_success()
+
+v0.8.8 归因探针（陈旧在飞回执劫持收口）：熔断前已放行的在飞请求，其
+迟到的成功回执曾能把 HALF_OPEN 判成 CLOSED——探针尚未回音，恢复即被
+宣布，随后的探针失败报告在 CLOSED 口径下只算普通失败，依赖仍坏却全量
+放行（fail-open）。现 HALF_OPEN 期间 record_success / record_failure
+一律视为陈旧回执：只计数留痕（report().stale_reports），不改状态不出
+判定；唯一能出探针判定的是归因通道 probe_verdict()，调用方以
+last_admission_probe 识别自己是否探针后如实回执。
 
 CLI 自检：
     circuit_breaker.py selftest
@@ -63,16 +76,25 @@ class CircuitBreaker:
         self._half_open_at = None     # 探针发出时刻（探针超时复位用）
         self._trip_reason = None
         self._trip_count = 0
+        # v0.8.8 归因探针：本次 allow() 放行是否即 HALF_OPEN 探针；
+        # 陈旧回执计数（HALF_OPEN 期间经老接口到达的回执）。
+        self.last_admission_probe = False
+        self._stale_reports = 0
 
     # ---- 对外主接口 ----
     def allow(self):
-        """是否放行。状态不明/内部异常一律拒绝（fail-closed）。"""
+        """是否放行。状态不明/内部异常一律拒绝（fail-closed）。
+
+        v0.8.8：放行同时更新 last_admission_probe——调用方据此识别本次
+        放行是否 HALF_OPEN 探针，回执走对应通道（probe_verdict 或
+        record_success/record_failure）。"""
         try:
             if self.state == "OPEN":
                 if self._clock() - self._opened_at >= self.cooldown_seconds:
                     self.state = "HALF_OPEN"
                     self._half_open_probe_used = False
                 else:
+                    self.last_admission_probe = False
                     return False
             if self.state == "HALF_OPEN":
                 if self._half_open_probe_used:
@@ -82,27 +104,58 @@ class CircuitBreaker:
                         self.state = "OPEN"
                         self._opened_at = self._clock()
                         self._trip_reason = "探针超时无回音，复位重新冷却"
+                    self.last_admission_probe = False
                     return False
                 self._half_open_probe_used = True
                 self._half_open_at = self._clock()
+                self.last_admission_probe = True
                 return True
+            self.last_admission_probe = False
             return True             # CLOSED
         except Exception:
+            self.last_admission_probe = False
             return False
 
-    def record_success(self):
-        self._consecutive_failures = 0
-        self._push(True)
-        if self.state == "HALF_OPEN":
+    def probe_verdict(self, success, reason=""):
+        """v0.8.8 归因探针回执：只有本通道能出 HALF_OPEN 探针判定。
+
+        调用方在 allow() 放行且 last_admission_probe=True 时，探针执行
+        完毕后如实回执：success=True → 回 CLOSED；success=False → 回
+        OPEN 重新冷却。非 HALF_OPEN 状态到达的回执一律视为陈旧（迟到/
+        重复），只计数留痕不改状态，返回 False 供调用方感知。
+        """
+        if self.state != "HALF_OPEN":
+            self._stale_reports += 1
+            return False
+        if success:
+            self._push(True)
+            self._consecutive_failures = 0
             self.state = "CLOSED"
             self._trip_reason = None
+        else:
+            self._push(False)
+            self._trip("探针失败：" + reason)
+        return True
+
+    def record_success(self):
+        """普通成功回执。v0.8.8：HALF_OPEN 期间视为陈旧回执——只计数
+        留痕，不再把熔断器判回 CLOSED（防陈旧在飞成功劫持探针判定，
+        fail-open）；探针回执须走 probe_verdict。"""
+        if self.state == "HALF_OPEN":
+            self._stale_reports += 1
+            return
+        self._consecutive_failures = 0
+        self._push(True)
 
     def record_failure(self, reason=""):
+        """普通失败回执。v0.8.8：HALF_OPEN 期间视为陈旧回执——只计数
+        留痕，不再充当探针失败判定（归因通道 probe_verdict(False) 才
+        是探针失败）；CLOSED/OPEN 口径不变。"""
+        if self.state == "HALF_OPEN":
+            self._stale_reports += 1
+            return
         self._consecutive_failures += 1
         self._push(False)
-        if self.state == "HALF_OPEN":
-            self._trip("探针失败：" + reason)
-            return
         if self._consecutive_failures >= self.max_consecutive_failures:
             self._trip("连续失败 %d 次：%s" % (self._consecutive_failures, reason))
         elif self._failure_rate() is not None and self._failure_rate() > self.max_failure_rate:
@@ -157,7 +210,10 @@ class CircuitBreaker:
         return {"state": self.state, "trip_count": self._trip_count,
                 "trip_reason": self._trip_reason,
                 "consecutive_failures": self._consecutive_failures,
-                "window_failure_rate": self._failure_rate()}
+                "window_failure_rate": self._failure_rate(),
+                # v0.8.8: HALF_OPEN 期间经老接口到达的陈旧回执计数——
+                # 留痕写了要有人读，静默吞掉等于没留痕。
+                "stale_reports": self._stale_reports}
 
 
 def selftest():
@@ -185,7 +241,7 @@ def selftest():
     now[0] += 61                       # 冷却期满
     check("冷却期满 → HALF_OPEN 放行探针", cb.allow())
     check("探针名额已用 → 其余拒绝", not cb.allow())
-    cb.record_success()
+    cb.probe_verdict(True)             # v0.8.8：探针回执走归因通道
     check("探针成功 → 回 CLOSED", cb.state == "CLOSED" and cb.allow())
 
     # 失败率越界：4 次里 3 次失败 = 75% 不越界（阈值 0.75），第 4 次失败后 4/4 越界
@@ -216,7 +272,7 @@ def selftest():
     check("cb4 超时后复位回 OPEN", cb4.state == "OPEN")
     now[0] += 61                       # 复位后重新冷却期满
     check("cb4 重新冷却后新探针放行", cb4.allow() and cb4.state == "HALF_OPEN")
-    cb4.record_success()
+    cb4.probe_verdict(True)            # v0.8.8：探针回执走归因通道
     check("cb4 新探针成功 → CLOSED", cb4.state == "CLOSED" and cb4.allow())
 
     # v0.7.0：recovery_ready 只读查询（接管恢复状态机的恢复前自检用）
@@ -241,6 +297,37 @@ def selftest():
     ok_r, info_r = cb5.recovery_ready()
     check("HALF_OPEN 探针超时后 → 就绪", ok_r
           and info_r["probe_available"] is True)
+
+    # v0.8.8 归因探针回归：陈旧在飞成功曾把 HALF_OPEN 劫持判成 CLOSED
+    # （探针未回音恢复即被宣布，随后的探针失败在 CLOSED 口径下只算普通
+    # 失败，依赖仍坏却全量放行，fail-open）。
+    cb6 = CircuitBreaker(max_consecutive_failures=2, cooldown_seconds=60,
+                         clock=clock)
+    cb6.allow()                        # 请求 A 在熔断前放行（在飞）
+    cb6.record_failure("依赖故障1"); cb6.record_failure("依赖故障2")
+    check("cb6 达阈值 → OPEN", cb6.state == "OPEN")
+    now[0] += 61
+    check("cb6 冷却期满放行探针且归因标记为真",
+          cb6.allow() and cb6.state == "HALF_OPEN"
+          and cb6.last_admission_probe is True)
+    cb6.record_success()               # 陈旧在飞请求 A 迟到的成功回执
+    check("cb6 陈旧成功不再劫持 → 仍 HALF_OPEN",
+          cb6.state == "HALF_OPEN" and cb6.report()["stale_reports"] == 1)
+    cb6.record_failure("陈旧失败同样只计数")
+    check("cb6 陈旧失败不改状态", cb6.state == "HALF_OPEN"
+          and cb6.report()["stale_reports"] == 2)
+    cb6.probe_verdict(False, "探针实测依赖仍坏")
+    check("cb6 归因探针失败 → 回 OPEN 重新冷却", cb6.state == "OPEN")
+    now[0] += 61
+    check("cb6 重新冷却后新探针放行", cb6.allow()
+          and cb6.state == "HALF_OPEN" and cb6.last_admission_probe is True)
+    cb6.probe_verdict(True)
+    check("cb6 归因探针成功 → CLOSED", cb6.state == "CLOSED")
+    check("cb6 非探针放行归因标记为假", cb6.allow()
+          and cb6.last_admission_probe is False)
+    check("cb6 非 HALF_OPEN 的探针回执视为陈旧",
+          cb6.probe_verdict(True) is False
+          and cb6.report()["stale_reports"] == 3)
 
     print("SELFTEST %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1

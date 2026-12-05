@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - 标准笼头（编排层）：配置驱动，把十件散件按默认管线一次串起来。
 - 社区标准件：CONTRIBUTING、CODE_OF_CONDUCT、SECURITY。
 
+## [0.8.8] - 2026-12-06
+
+### Fixed
+- 熔断停机器「陈旧在飞回执劫持探针判定」（库级状态机洞，与探针超时永久停机同族）：熔断前放行的在飞请求，其迟到的 `record_success()` 在状态被 `allow()` 推进到 HALF_OPEN 后把熔断器判回 CLOSED——探针尚未回音即被宣布恢复；随后探针失败报告在 CLOSED 口径下只算普通失败（阈值 2 时不再熔断），依赖仍坏却全量放行，fail-open。修法＝归因探针通道：`allow()` 放行时维护 `last_admission_probe` 归因标记，新增 `probe_verdict(success, reason)` 作为唯一能出 HALF_OPEN 判定的通道（True→CLOSED、False→`_trip("探针失败：...")`、非 HALF_OPEN 到达计陈旧回执返回 False）；HALF_OPEN 期间 `record_success`/`record_failure` 视为陈旧回执只计入 `report()` 的 `stale_reports` 不改状态。行为变化：HALF_OPEN 期间老接口回执不再影响状态机，并发调用方须迁移到归因探针通道；CLOSED/OPEN 口径下老接口语义不变。`runtime_harness` 全部调用点已迁移（ALLOW 分流 probe/普通回执、三处失败按归因分流 `probe_verdict(False, ...)`）。复现 1/1→0/1，全组件 selftest 全绿（熔断器 30/30 含新增回归 8 例：陈旧成功不劫持、探针失败回 OPEN、归因探针成功回 CLOSED 等）。
+
 ## [0.8.7] - 2026-12-06
 
 ### Fixed
