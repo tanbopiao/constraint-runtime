@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - 标准笼头（编排层）：配置驱动，把十件散件按默认管线一次串起来。
 - 社区标准件：CONTRIBUTING、CODE_OF_CONDUCT、SECURITY。
 
+## [0.8.3] - 2026-12-05
+
+### Fixed
+- 七个链闸（输出/身份/登记/结算/协同/评测/确认）入链载荷统一深拷贝脱钩（浅引用入链族收口，对齐 agent-eval-engine 0.4.2 / jiushu-governance 0.1.22 同族修法）——此前 `coord_gate.write` 的 `value`、`settlement_receipt_gate.settle` 的 `outcome` 等载荷以调用方引用直接入链，入链哈希按当时内容计算，调用方持同一引用原地私改即令内存验链报篡改（无辜改写毒化全链），且下一次落盘把改写内容冲上盘致磁盘链哈希与内容永久错位。复现 4 项全消，全量 selftest 全绿（协同闸 57/57、结算闸 38/38 含新增回归 4 例）。
+
 ## [Unreleased]
 
 ### Changed

@@ -45,6 +45,7 @@ CLI 自检：
     settlement_receipt_gate.py selftest
 """
 
+import copy
 import hashlib
 import hmac
 import json
@@ -91,6 +92,12 @@ class SettlementGate:
     # ---------- 哈希链 ----------
 
     def _append(self, event, detail):
+        # v0.8.3：入链载荷深拷贝脱钩（浅引用入链族收口，对齐
+        # agent-eval-engine 0.4.2 / jiushu-governance 0.1.22 同族修法）——
+        # 载荷若携带调用方对象引用，入链哈希按当时内容计算，调用方
+        # 持同一引用原地私改即令内存验链报篡改（无辜改写毒化全链），
+        # 且下一次 _flush 把改写内容冲上盘致磁盘链哈希与内容永久错位。
+        detail = copy.deepcopy(detail)
         seq = len(self.entries) + 1
         ts = time.strftime("%Y-%m-%dT%H:%M:%S+08:00")
         prev = self.entries[-1]["hash"] if self.entries else "GENESIS"
@@ -478,6 +485,20 @@ def selftest():
               SettlementGate().persist_status()["persisted"] is False)
         check("落盘重载后链校验通过",
               SettlementGate(chain_path=cp).verify_chain()[0])
+
+    # 入链载荷深拷贝脱钩（v0.8.3，浅引用入链族）：settle 的 outcome 以
+    # 调用方引用入链时，调用方持同一引用原地私改不得毒化内存链，也不得
+    # 随下一次 _flush 把改写内容冲上盘致磁盘链哈希与内容错位。
+    gs = SettlementGate()
+    gs.claim("t-deep")
+    outcome = {"result": "ok"}
+    gs.settle("t-deep", gs.tasks["t-deep"]["token"], outcome)
+    outcome["result"] = "forged"     # 无辜改写：不得毒化链
+    check("引用入链_私改不毒化内存链", gs.verify_chain()[0])
+    gs.claim("t-deep2")
+    ev = [e for e in gs.entries if e["event"] == "settle"][0]
+    check("引用入链_磁盘内容与哈希一致",
+          ev["detail"]["outcome"] == {"result": "ok"})
 
     passed = sum(1 for _, c in results if c)
     for name, cond in results:

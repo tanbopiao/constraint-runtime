@@ -60,6 +60,7 @@ CLI 自检：
     coord_gate.py selftest
 """
 
+import copy
 import hashlib
 import json
 import math
@@ -119,6 +120,12 @@ class CoordGate:
     # ---------- 哈希链 ----------
 
     def _append(self, event, detail):
+        # v0.8.3：入链载荷深拷贝脱钩（浅引用入链族收口，对齐
+        # agent-eval-engine 0.4.2 / jiushu-governance 0.1.22 同族修法）——
+        # 载荷若携带调用方对象引用，入链哈希按当时内容计算，调用方
+        # 持同一引用原地私改即令内存验链报篡改（无辜改写毒化全链），
+        # 且下一次 _flush 把改写内容冲上盘致磁盘链哈希与内容永久错位。
+        detail = copy.deepcopy(detail)
         self._seq += 1
         ts = time.strftime("%Y-%m-%dT%H:%M:%S+08:00")
         prev = self.entries[-1]["hash"] if self.entries else "GENESIS"
@@ -864,6 +871,20 @@ def selftest():
           not [n for n in os.listdir(tmpdir) if n.endswith(".tmp")])
     check("memory_mode_persist_status",
           CoordGate().persist_status()["persisted"] is False)
+
+    # 56. 入链载荷深拷贝脱钩（v0.8.3，浅引用入链族）：write 的 value 以
+    # 调用方引用入链时，调用方持同一引用原地私改不得毒化内存链，也不得
+    # 随下一次 _flush 把改写内容冲上盘致磁盘链哈希与内容错位。
+    gd = CoordGate()
+    val = {"amount": 1}
+    mval, _ = gd.write("g9", "报销", "金额", val, 0.9, "human_confirmed", "a1")
+    val["amount"] = 999          # 无辜改写：不得毒化链
+    check("引用入链_私改不毒化内存链", gd.verify_chain()[0])
+    gd.write("g9", "报销", "备注", "x", 0.8, "trusted_tool", "a1")
+    ev = [e for e in gd.entries
+          if e["event"] == "write" and e["detail"].get("mid") == mval][0]
+    check("引用入链_磁盘内容与哈希一致",
+          ev["detail"]["value"] == {"amount": 1})
 
     # 汇总
     passed = sum(1 for _, c in results if c)

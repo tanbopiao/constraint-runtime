@@ -48,6 +48,7 @@ CLI 自检：
     identity_gate.py selftest
 """
 
+import copy
 import hashlib
 import hmac
 import json
@@ -83,6 +84,12 @@ class IdentityGate:
     # ---------- 哈希链 ----------
 
     def _append(self, event, detail):
+        # v0.8.3：入链载荷深拷贝脱钩（浅引用入链族收口，对齐
+        # agent-eval-engine 0.4.2 / jiushu-governance 0.1.22 同族修法）——
+        # 载荷若携带调用方对象引用，入链哈希按当时内容计算，调用方
+        # 持同一引用原地私改即令内存验链报篡改（无辜改写毒化全链），
+        # 且下一次 _flush 把改写内容冲上盘致磁盘链哈希与内容永久错位。
+        detail = copy.deepcopy(detail)
         seq = len(self.entries) + 1
         ts = time.strftime("%Y-%m-%dT%H:%M:%S+08:00")
         prev = self.entries[-1]["hash"] if self.entries else "GENESIS"
