@@ -153,7 +153,11 @@ class EvalReplay:
             # 0.8.11：类型损坏隔离——非 dict 条目（如裸数字）与半截行同族
             # （0.8.1 只隔离解析损坏，类型损坏漏网；approval_gate 0.8.10
             # 同族收口），载入层即隔离，不流入重放循环裸崩。
-            if not isinstance(parsed, dict):
+            # 0.8.12：字段级类型守卫——detail 非 dict（如被写坏成字符串）
+            # 同样在重放循环 d.get() AttributeError 裸崩（0.8.11 只守卫
+            # 顶层类型，字段类型漏网），与顶层非 dict 同权并入损坏尾部。
+            if not isinstance(parsed, dict) or not isinstance(
+                    parsed.get("detail", {}), dict):
                 corrupt_bytes = b"".join(lines[i:])
                 break
             entries.append(parsed)
@@ -193,12 +197,21 @@ class EvalReplay:
                     self.cases[cid]["evidence"] = d["evidence"]
 
     def verify_chain(self):
+        # 0.8.12：防御性取字段——链校验器遇到形状不完整条目（缺 seq/ts/
+        # event/detail/prev/hash 任一字段的合法 JSON dict，如外部工具
+        # 截断写坏）此前裸下标 KeyError 裸崩（fail-broken）；校验器的
+        # 职责是报告断链位置，不是自己崩掉。缺字段按哈希不匹配同权，
+        # 返回 (False, broken_at_seq)。
         prev = "GENESIS"
         for e in self.entries:
-            expect = _entry_hash(e["seq"], e["ts"], e["event"], e["detail"], prev)
-            if e["prev"] != prev or e["hash"] != expect:
-                return False, {"broken_at_seq": e["seq"]}
-            prev = e["hash"]
+            seq = e.get("seq")
+            ts = e.get("ts")
+            event = e.get("event")
+            detail = e.get("detail")
+            expect = _entry_hash(seq, ts, event, detail, prev)
+            if e.get("prev") != prev or e.get("hash") != expect:
+                return False, {"broken_at_seq": seq}
+            prev = e.get("hash")
         return True, {"entries": len(self.entries)}
 
     def persist_status(self):
@@ -533,6 +546,48 @@ def selftest():
               _g811.persist_status()["corrupt_tail"] is not None)
         check("类型损坏前缀照常载入",
               any(e.get("event") == "noop" for e in _g811.entries))
+
+    # 0.8.12 回归：字段级类型与形状损坏收口（detail 非 dict 载入隔离＋
+    # verify_chain 防御性取字段，缺字段条目判链不裸崩）
+    import tempfile as _tf812
+    with _tf812.TemporaryDirectory() as _td812:
+        # detail 字段类型损坏（字符串）：0.8.11 只守顶层，此处载入裸崩
+        _cp = os.path.join(_td812, "fielddmg.jsonl")
+        with open(_cp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"seq": 1, "ts": "t", "event": "record",
+                                "detail": "oops", "prev": "G",
+                                "hash": "h"}) + "\n")
+        try:
+            _g812 = EvalReplay(chain_path=_cp)
+            _crash812 = False
+        except Exception:
+            _g812, _crash812 = None, True
+        check("detail 非 dict 载入不裸崩", (not _crash812)
+              and isinstance(_g812, EvalReplay))
+        check("detail 类型损坏并入隔离尾部",
+              _g812.persist_status()["corrupt_tail"] is not None
+              and [e["event"] for e in _g812.entries]
+              == ["chain_corrupt_isolated"])
+        # 缺字段条目：verify_chain 报断链而非 KeyError
+        _cp2 = os.path.join(_td812, "missing.jsonl")
+        with open(_cp2, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"seq": 1, "ts": "t",
+                                "event": "record", "detail": {}}) + "\n")
+        _g812b = EvalReplay(chain_path=_cp2)
+        try:
+            _ok812, _det812 = _g812b.verify_chain()
+            _crash812b = False
+        except Exception:
+            _ok812, _det812, _crash812b = None, None, True
+        check("缺字段条目判链不裸崩且报断链",
+              (not _crash812b) and (not _ok812)
+              and _det812["broken_at_seq"] == 1)
+        # 好链 verify_chain 语义不变
+        _g812c = EvalReplay()
+        _g812c.record("c812", IN, OUT, CFG)
+        _ok812c, _det812c = _g812c.verify_chain()
+        check("好链判链语义不变", _ok812c
+              and _det812c["entries"] == 1)
 
     passed = sum(1 for _, c in results if c)
     for name, cond in results:

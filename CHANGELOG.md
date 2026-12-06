@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.8.12] - 2026-12-07
+
+### Fixed
+- 评测算子「字段级类型与形状损坏裸崩」两处（0.8.11 载入层类型守卫的字段级漏网面）：①`EvalReplay._load_chain()` 重放循环对条目 `detail` 字段不验类型直接 `d.get()`，`detail` 被写坏成非 dict（如字符串 `{"seq":1,...,"detail":"oops",...}`）即 AttributeError，实例永久起不来（fail-broken）——与 0.8.1 半截行、0.8.11 顶层非 dict 同族（0.8.11 只守卫顶层类型，字段类型漏网）；修法＝字段级类型守卫，`detail` 非 dict 与顶层非 dict 同权并入损坏尾部隔离备份留证。②`verify_chain()` 对形状不完整条目（缺 seq/ts/event/detail/prev/hash 任一字段的合法 JSON dict，如外部工具截断写坏）裸下标 KeyError 裸崩——链校验器的职责是报告断链位置，不是自己崩掉；修法＝防御性取字段，缺字段按哈希不匹配同权返回 `(False, {"broken_at_seq": seq})`。复现 2/2→0/2，selftest 41/41 全绿（新增回归 4 例：detail 非 dict 载入不裸崩、隔离尾部可见、缺字段条目判链报断链、好链判链语义不变）。
+
 ## [0.8.9] - 2026-12-06
 
 ### Fixed
