@@ -66,7 +66,7 @@ import re
 import sys
 from collections import defaultdict
 
-ENGINE_VERSION = "fence-rule-engine v0.2"
+ENGINE_VERSION = "fence-rule-engine v0.3"
 
 # 风险五档（AIIA 行为可控预对标缺口 #1，v0.6.0）：
 # 分级标签挂在规则上，命中即取最高档；未标注的命中规则缺省 L2；
@@ -152,17 +152,24 @@ class FenceEngine:
         self._load(rules_path)
 
     def _load(self, path):
+        # v0.8.9 装配原子化：解析、结构校验、风险档校验、正则预编译
+        # 全部先在局部完成，全部通过后才提交引擎内存状态。修复热更
+        # 半提交——旧实现先改 self.package/package_version/fail_closed/
+        # rules，最后才预编译正则；新规则包带非法正则时 reload 向调用方
+        # 报错，但引擎内存已是新包，报错语义与实际执政规则脱节（操作员
+        # 以为热更失败旧规则仍在执政，实际新策略已生效）。修后 reload
+        # 报错即旧包继续执政，报错语义与内存执政一致。
         with open(path, "r", encoding="utf-8") as f:
             pkg = json.load(f)
         if not isinstance(pkg, dict) or not isinstance(pkg.get("rules"), list):
             raise ValueError("rule package malformed: missing rules[]")
-        self.package = pkg.get("package", "unnamed")
-        self.package_version = pkg.get("version", "?")
-        self.fail_closed = pkg.get("fail_closed", True)
-        self.rules = pkg["rules"]
+        new_package = pkg.get("package", "unnamed")
+        new_version = pkg.get("version", "?")
+        new_fail_closed = pkg.get("fail_closed", True)
+        new_rules = pkg["rules"]
         # 风险分级标签装配期校验（v0.6.0）：标了就必须是 1..5 的整数，
         # 乱标在装配期即拒——分级错了比没有分级更危险。
-        for rule in self.rules:
+        for rule in new_rules:
             if "risk_level" in rule:
                 rl = rule["risk_level"]
                 if not isinstance(rl, int) or isinstance(rl, bool) \
@@ -170,13 +177,23 @@ class FenceEngine:
                     raise ValueError(
                         "rule %s: risk_level must be int in %s"
                         % (rule.get("id", "?"), sorted(RISK_LEVELS)))
-        self._precompile_regex()
+        self._precompile_regex(new_rules)
+        # 全部校验通过，才提交内存状态（装配原子化提交点）
+        self.package = new_package
+        self.package_version = new_version
+        self.fail_closed = new_fail_closed
+        self.rules = new_rules
 
-    def _precompile_regex(self):
+    def _precompile_regex(self, rules=None):
         """装配期预编译全部 regex 算子（0.5.0 评审修正）：
         模式非法在装配期即抛异常（管线期 fail-closed），
         事件期只查缓存，不反复编译。恶意回溯模式拖垮求值的
-        前提是规则包来源不可信——该前提不在防御范围内（见模块诚实边界）。"""
+        前提是规则包来源不可信——该前提不在防御范围内（见模块诚实边界）。
+        v0.8.9：可传入待装配的 rules（默认 self.rules 保持兼容），
+        供 _load 在提交内存前对局部规则集预编译。"""
+        if rules is None:
+            rules = self.rules
+
         def _walk(match):
             if not isinstance(match, dict):
                 return
@@ -189,7 +206,7 @@ class FenceEngine:
             if match.get("op") == "regex":
                 _compile_regex(match.get("value", ""))
 
-        for rule in self.rules:
+        for rule in rules:
             _walk(rule.get("match", {}))
 
     def reload(self):
@@ -347,6 +364,44 @@ def selftest():
             check("非法正则装配即拒", False)
         except re.error:
             check("非法正则装配即拒", True)
+
+        # 0.8.9 回归：热更半提交收口——reload 报错语义与内存执政一致。
+        # 好包建引擎 → 同路径写坏正则包 → reload 抛异常 → 断言旧包仍在
+        # 执政（版本号不变、判定仍按旧规则 BLOCK）→ 修好文件 reload 成功恢复。
+        hot_pkg = {"package": "热更包", "version": "v1-good", "fail_closed": True,
+                   "rules": [{"id": "H1", "title": "大额拦截", "status": "live",
+                              "match": {"field": "fields.amount", "op": ">",
+                                        "value": 3000},
+                              "message": "超限"}]}
+        p7 = os.path.join(td, "hot.json")
+        with open(p7, "w", encoding="utf-8") as f:
+            json.dump(hot_pkg, f, ensure_ascii=False)
+        hot = FenceEngine(p7)
+        v = hot.evaluate({"fields": {"amount": 5000}})
+        check("热更基线：好包 v1-good BLOCK 正常", v["decision"] == "BLOCK")
+        bad_hot = dict(hot_pkg, package="热更包", version="v2-bad",
+                       rules=[{"id": "H2", "match": {"field": "text",
+                               "op": "regex", "value": "(["}}])
+        with open(p7, "w", encoding="utf-8") as f:
+            json.dump(bad_hot, f, ensure_ascii=False)
+        try:
+            hot.reload()
+            reloaded_clean = False
+        except re.error:
+            reloaded_clean = True
+        check("坏正则包热更 → reload 报错", reloaded_clean)
+        check("reload 报错后旧包仍在执政：版本号不变",
+              hot.package_version == "v1-good" and hot.package == "热更包")
+        v = hot.evaluate({"fields": {"amount": 5000}})
+        check("reload 报错后旧包仍在执政：判定仍按旧规则 BLOCK",
+              v["decision"] == "BLOCK" and len(v["hits"]) == 1
+              and v["hits"][0]["rule"] == "H1")
+        with open(p7, "w", encoding="utf-8") as f:
+            json.dump(hot_pkg, f, ensure_ascii=False)
+        hot.reload()
+        check("修好文件后热更 → 成功恢复", hot.package_version == "v1-good")
+        v = hot.evaluate({"fields": {"amount": 5000}})
+        check("恢复后判定正常", v["decision"] == "BLOCK")
 
         # 风险五档（v0.6.0）：命中取最高档 / 未标注缺省 L2 / 未命中 L1
         risk_pkg = {"package": "风险包", "version": "t5", "fail_closed": True,

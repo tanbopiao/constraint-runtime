@@ -7,12 +7,12 @@
     "url": "https://github.com/tanbopiao/constraint-runtime",
     "source": "github"
   },
-  "version": "0.7.0",
+  "version": "0.8.9",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "constraint-runtime",
-      "version": "0.7.0",
+      "version": "0.8.9",
       "transport": {
         "type": "stdio"
       }

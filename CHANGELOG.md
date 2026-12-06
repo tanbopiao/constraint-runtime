@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.8.9] - 2026-12-06
+
+### Fixed
+- 围栏规则引擎「热更半提交：装配期异常时内存已换新包，报错语义与执政规则脱节」（0.7.8 收口过的「内存已改、报错返回」半提交族在热更路径漏修）：`FenceEngine._load()` 先改内存状态（`package`/`package_version`/`fail_closed`/`rules` 全部换新）最后才跑 `_precompile_regex()`；新规则包带非法正则时 `reload()` 向调用方报错，但引擎内存已是新包——操作员以为热更失败旧规则仍在执政，实际新策略已生效（含 `fail_closed` 翻转变体风险）。修法＝装配原子化：JSON 解析、结构校验、风险档校验、正则预编译全部先在局部完成（`_precompile_regex` 改为可传入待装配 rules，默认 `self.rules` 保持兼容），全部通过后才提交引擎内存状态；reload 报错即旧包继续执政，报错语义与内存执政一致。复现 1/1→0/1，全组件 selftest 全绿（围栏引擎 26/26 含新增回归 7 例：坏正则包 reload 报错后版本号不变、判定仍按旧规则 BLOCK、修好文件 reload 成功恢复等）。
+
 ## [0.1] - 2026-11-22
 
 ### Added
