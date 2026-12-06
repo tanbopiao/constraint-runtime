@@ -152,10 +152,17 @@ class SettlementGate:
             if not line.strip():
                 continue
             try:
-                entries.append(json.loads(line.decode("utf-8")))
+                parsed = json.loads(line.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
                 corrupt_bytes = b"".join(lines[i:])
                 break
+            # 0.8.11：类型损坏隔离——非 dict 条目（如裸数字）与半截行同族
+            # （0.8.1 只隔离解析损坏，类型损坏漏网；approval_gate 0.8.10
+            # 同族收口），载入层即隔离，不流入重放循环裸崩。
+            if not isinstance(parsed, dict):
+                corrupt_bytes = b"".join(lines[i:])
+                break
+            entries.append(parsed)
         self.entries = entries
         if corrupt_bytes:
             self._corrupt_tail = "%d bytes isolated at entry %d" % (
@@ -499,6 +506,19 @@ def selftest():
     ev = [e for e in gs.entries if e["event"] == "settle"][0]
     check("引用入链_磁盘内容与哈希一致",
           ev["detail"]["outcome"] == {"result": "ok"})
+
+    # 0.8.11 回归：链重放类型损坏裸崩同族收口（载入层隔离，对齐 approval_gate 0.8.10）
+    import tempfile as _tf811
+    with _tf811.TemporaryDirectory() as _td811:
+        _cp = os.path.join(_td811, "typedmg.jsonl")
+        with open(_cp, "w", encoding="utf-8") as f:
+            f.write('{"seq": 1, "ts": "t", "event": "noop"}\n5\n')  # 好 dict 条目＋裸数字
+        _g811 = SettlementGate(chain_path=_cp)
+        check("类型损坏构造不裸崩", isinstance(_g811, SettlementGate))
+        check("类型损坏隔离可见",
+              _g811.persist_status()["corrupt_tail"] is not None)
+        check("类型损坏前缀照常载入",
+              any(e.get("event") == "noop" for e in _g811.entries))
 
     passed = sum(1 for _, c in results if c)
     for name, cond in results:

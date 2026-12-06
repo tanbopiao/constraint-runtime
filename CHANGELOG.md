@@ -14,6 +14,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Fixed
 - 审批闸「链重放类型损坏裸崩」：`ApprovalGate._rebuild_from_chain()` 对链文件中的非 dict 条目（如 JSON 数组里混入一行裸数字 `5`）第一遍 legacy 判定直接 `e.get("event")` AttributeError，实例永久起不来（fail-broken）——与 0.8.1 修掉的「半截 JSON 行裸崩」同族（那次只隔离了解析损坏，类型损坏漏网）。修法＝重放原子化＋类型损坏隔离 fail-closed：第一遍遇非 dict 条目置 `_replay_broken` 返回；第二遍重放改局部 dict（new_confirmers/new_requests/new_veto）逐条 try/except（TypeError/KeyError/AttributeError/ValueError），全部成功才提交内存；`_ensure_rebuildable` 对 `_replay_broken` 拒写（`replay_broken_chain_not_rebuildable`），`persist_status` 暴露 `replay_broken`。复现 1/1→0/1，审批闸 selftest 全绿含新增回归 5 例（类型损坏构造不裸崩、断点可见、写路径拒绝、resolve 按 unknown 拒绝、好链重启重放完整重建）。APPROVAL_VERSION 升 v0.1.4。
 
+## [0.8.11] - 2026-12-06
+
+### Fixed
+- 五个链组件（协同闸/身份闸/留痕重放器/输出闸/结算闸）「链重放类型损坏裸崩」同族收口：`_load_chain()` 对 `json.loads` 结果不验类型直接入链，非 dict 条目（如链文件一行裸数字 `5`）流入 `_rebuild_from_chain`/`_replay_state`/`_rebuild_quota` 重放循环 `e.get()` 即 AttributeError，实例永久起不来（fail-broken）——与 0.8.1 半截行、0.8.10 审批闸重放类型损坏同族（0.8.1 只隔离解析损坏；0.8.10 只收口审批闸一处，本轮按「修一处不等于同族清零」对 13 组件做类型损坏族完整性审计，坐实其余 5 组件载入层同款漏网）。修法＝载入层类型守卫：非 dict 条目与半截行同权，并入损坏尾部隔离备份留证，完整前缀照常载入，重放循环不再接触类型损坏（approval_gate 已有 0.8.10 重放级守卫，保持双层防御不变）。独立 PoC 旧版裸崩 1/1→修复后 0/1，全组件 selftest 全绿（5 组件各新增回归 3 例：构造不裸崩、隔离可见、前缀照常载入）。
+
 ## [0.1] - 2026-11-22
 
 ### Added
