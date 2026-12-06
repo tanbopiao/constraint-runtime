@@ -9,6 +9,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Fixed
 - 围栏规则引擎「热更半提交：装配期异常时内存已换新包，报错语义与执政规则脱节」（0.7.8 收口过的「内存已改、报错返回」半提交族在热更路径漏修）：`FenceEngine._load()` 先改内存状态（`package`/`package_version`/`fail_closed`/`rules` 全部换新）最后才跑 `_precompile_regex()`；新规则包带非法正则时 `reload()` 向调用方报错，但引擎内存已是新包——操作员以为热更失败旧规则仍在执政，实际新策略已生效（含 `fail_closed` 翻转变体风险）。修法＝装配原子化：JSON 解析、结构校验、风险档校验、正则预编译全部先在局部完成（`_precompile_regex` 改为可传入待装配 rules，默认 `self.rules` 保持兼容），全部通过后才提交引擎内存状态；reload 报错即旧包继续执政，报错语义与内存执政一致。复现 1/1→0/1，全组件 selftest 全绿（围栏引擎 26/26 含新增回归 7 例：坏正则包 reload 报错后版本号不变、判定仍按旧规则 BLOCK、修好文件 reload 成功恢复等）。
 
+## [0.8.10] - 2026-12-06
+
+### Fixed
+- 审批闸「链重放类型损坏裸崩」：`ApprovalGate._rebuild_from_chain()` 对链文件中的非 dict 条目（如 JSON 数组里混入一行裸数字 `5`）第一遍 legacy 判定直接 `e.get("event")` AttributeError，实例永久起不来（fail-broken）——与 0.8.1 修掉的「半截 JSON 行裸崩」同族（那次只隔离了解析损坏，类型损坏漏网）。修法＝重放原子化＋类型损坏隔离 fail-closed：第一遍遇非 dict 条目置 `_replay_broken` 返回；第二遍重放改局部 dict（new_confirmers/new_requests/new_veto）逐条 try/except（TypeError/KeyError/AttributeError/ValueError），全部成功才提交内存；`_ensure_rebuildable` 对 `_replay_broken` 拒写（`replay_broken_chain_not_rebuildable`），`persist_status` 暴露 `replay_broken`。复现 1/1→0/1，审批闸 selftest 全绿含新增回归 5 例（类型损坏构造不裸崩、断点可见、写路径拒绝、resolve 按 unknown 拒绝、好链重启重放完整重建）。APPROVAL_VERSION 升 v0.1.4。
+
 ## [0.1] - 2026-11-22
 
 ### Added

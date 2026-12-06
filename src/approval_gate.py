@@ -59,7 +59,7 @@ import json
 import os
 import time
 
-APPROVAL_VERSION = "approval-gate v0.1.3"
+APPROVAL_VERSION = "approval-gate v0.1.4"
 
 # 超时默认策略（秒）：按风险档位配置。L3 批量改数据默认 24h，
 # L4 对外发送默认 4h；未列出的档位沿用 24h 兜底。
@@ -101,6 +101,7 @@ class ApprovalGate:
         self._requests = {}     # approval_id -> request dict
         self._veto_cache = {}   # 同因否决缓存：fingerprint -> "vetoed"
         self._legacy = False    # 旧格式链标记：fail-closed 拒写（v0.7.4）
+        self._replay_broken = None  # v0.8.10：重放类型损坏断点（fail-closed 拒写）
         self.entries = []       # 哈希链事件
         self._seq = 0
         # v0.8.1：持久化健康态（persist_status 读出口可见，对齐 eval_replay 0.8.0）
@@ -204,7 +205,8 @@ class ApprovalGate:
         return {"persisted": self.chain_path is not None,
                 "flush_errors": self._persist_errors,
                 "last_flush_error": self._last_flush_error,
-                "corrupt_tail": self._corrupt_tail}
+                "corrupt_tail": self._corrupt_tail,
+                "replay_broken": self._replay_broken}
 
     def _rebuild_from_chain(self):
         """v0.7.4：恢复路径从链重放重建内存态——确认人、确认请求、同因
@@ -212,9 +214,23 @@ class ApprovalGate:
         重启后已批准请求 resolve 返回 unknown（「确认了就留痕」承诺在
         重启侧失效）、同因缓存清零（被否决动作可重新发起，否决终局被
         重启整个绕过）。旧格式链（事件缺重建所需字段）fail-closed：
-        只保留审计，写路径一律拒绝 legacy_chain_not_rebuildable。"""
+        只保留审计，写路径一律拒绝 legacy_chain_not_rebuildable。
+        v0.8.10：重放原子化＋类型损坏隔离——此前重放直接改
+        self._confirmers/_requests/_veto_cache，链上畸形类型条目
+        （JSON 可解析但类型不符：非 dict 条目、roles 不可迭代、
+        action 非字符串等）在重放中途裸崩，实例永久起不来
+        （fail-broken；0.8.1 只隔离了解析损坏，类型损坏漏网）。
+        修法：①重放先在局部完成，全部成功才提交内存（与围栏引擎
+        0.8.9 装配原子化同族）；②单条目重放异常不再炸穿构造——标记
+        replay_broken（fail-closed：写路径拒绝、内存态不提交，
+        resolve 一律按无记录 unknown 拒绝），断点与原因
+        persist_status 可见，审计条目原样保留可 verify。"""
         # 第一遍：legacy 判定（全有或全无，不做部分重建）
         for e in self.entries:
+            if not isinstance(e, dict):
+                self._replay_broken = "non-dict entry: %r" % (
+                    e if isinstance(e, (str, int, float, bool)) else type(e).__name__,)
+                return
             ev, d = e.get("event"), e.get("detail") or {}
             if ev == "register_confirmer":
                 need = ("subject", "credential_hash", "roles")
@@ -228,67 +244,81 @@ class ApprovalGate:
             if not isinstance(d, dict) or any(k not in d for k in need):
                 self._legacy = True
                 return
-        # 第二遍：重放重建
-        for e in self.entries:
+        # 第二遍：重放重建（局部态，全部成功才提交——重放原子化）
+        new_confirmers, new_requests, new_veto = {}, {}, {}
+        for idx, e in enumerate(self.entries):
             ev, d = e.get("event"), e.get("detail") or {}
-            if ev == "register_confirmer":
-                self._confirmers[d["subject"]] = {
-                    "credential": d["credential_hash"],
-                    "roles": list(d["roles"])}
-            elif ev == "request":
-                self._requests[d["approval_id"]] = {
-                    "approval_id": d["approval_id"],
-                    "action": d["action"],
-                    "risk_level": d["risk_level"],
-                    "required": d["required"],
-                    "roles": list(d["roles"]),
-                    "requester": d.get("requester"),
-                    "opened_at": d["opened_at"],
-                    "deadline": d["deadline"],
-                    "status": PENDING,
-                    "confirmations": [],
-                    "levels": [{"roles": list(d["roles"]),
-                                "opened_at": d["opened_at"]}],
-                }
-            elif ev == "confirm":
-                req = self._requests.get(d.get("approval_id"))
-                if req is not None and d.get("subject") is not None \
-                        and d["subject"] not in req["confirmations"]:
-                    req["confirmations"].append(d["subject"])
-            elif ev == "approved":
-                req = self._requests.get(d.get("approval_id"))
-                if req is not None:
-                    req["status"] = APPROVED
-                    req["confirmations"] = list(d.get("confirmations") or [])
-                    fp = hashlib.sha256(
-                        req["action"].encode("utf-8")).hexdigest()
-                    self._veto_cache.pop(fp, None)
-            elif ev == "vetoed":
-                req = self._requests.get(d.get("approval_id"))
-                if req is not None:
-                    req["status"] = VETOED
-                    fp = hashlib.sha256(
-                        req["action"].encode("utf-8")).hexdigest()
-                    self._veto_cache[fp] = "vetoed"
-            elif ev == "expired":
-                req = self._requests.get(d.get("approval_id"))
-                if req is not None:
-                    req["status"] = EXPIRED
-            elif ev == "escalate":
-                req = self._requests.get(d.get("approval_id"))
-                if req is not None:
-                    req["status"] = PENDING
-                    req["roles"] = list(d.get("to_roles") or [])
-                    req["confirmations"] = []
-                    req["deadline"] = d["deadline"]
-                    req["levels"].append({"roles": list(d.get("to_roles") or []),
-                                          "opened_at": d["opened_at"]})
-            # 拒绝路径事件（*_refused）不改变状态，重放跳过
+            try:
+                if ev == "register_confirmer":
+                    new_confirmers[d["subject"]] = {
+                        "credential": d["credential_hash"],
+                        "roles": list(d["roles"])}
+                elif ev == "request":
+                    new_requests[d["approval_id"]] = {
+                        "approval_id": d["approval_id"],
+                        "action": d["action"],
+                        "risk_level": d["risk_level"],
+                        "required": d["required"],
+                        "roles": list(d["roles"]),
+                        "requester": d.get("requester"),
+                        "opened_at": d["opened_at"],
+                        "deadline": d["deadline"],
+                        "status": PENDING,
+                        "confirmations": [],
+                        "levels": [{"roles": list(d["roles"]),
+                                    "opened_at": d["opened_at"]}],
+                    }
+                elif ev == "confirm":
+                    req = new_requests.get(d.get("approval_id"))
+                    if req is not None and d.get("subject") is not None \
+                            and d["subject"] not in req["confirmations"]:
+                        req["confirmations"].append(d["subject"])
+                elif ev == "approved":
+                    req = new_requests.get(d.get("approval_id"))
+                    if req is not None:
+                        req["status"] = APPROVED
+                        req["confirmations"] = list(d.get("confirmations") or [])
+                        fp = hashlib.sha256(
+                            req["action"].encode("utf-8")).hexdigest()
+                        new_veto.pop(fp, None)
+                elif ev == "vetoed":
+                    req = new_requests.get(d.get("approval_id"))
+                    if req is not None:
+                        req["status"] = VETOED
+                        fp = hashlib.sha256(
+                            req["action"].encode("utf-8")).hexdigest()
+                        new_veto[fp] = "vetoed"
+                elif ev == "expired":
+                    req = new_requests.get(d.get("approval_id"))
+                    if req is not None:
+                        req["status"] = EXPIRED
+                elif ev == "escalate":
+                    req = new_requests.get(d.get("approval_id"))
+                    if req is not None:
+                        req["status"] = PENDING
+                        req["roles"] = list(d.get("to_roles") or [])
+                        req["confirmations"] = []
+                        req["deadline"] = d["deadline"]
+                        req["levels"].append({"roles": list(d.get("to_roles") or []),
+                                              "opened_at": d["opened_at"]})
+                # 拒绝路径事件（*_refused）不改变状态，重放跳过
+            except (TypeError, KeyError, AttributeError, ValueError) as exc:
+                self._replay_broken = (
+                    "entry %d (seq %r, event %r): %s: %s"
+                    % (idx, e.get("seq"), ev, type(exc).__name__, exc))
+                return
+        # 全部重放成功，才提交内存状态（重放原子化提交点）
+        self._confirmers = new_confirmers
+        self._requests = new_requests
+        self._veto_cache = new_veto
 
     def _ensure_rebuildable(self):
-        """legacy 链写路径拦截：旧格式链只读审计，拒绝新写入。"""
+        """legacy 链写路径拦截：旧格式链只读审计，拒绝新写入。
+        v0.8.10：重放类型损坏同样拒写（replay_broken_chain_not_rebuildable）。"""
         if self._legacy:
             return False, "legacy_chain_not_rebuildable"
+        if self._replay_broken:
+            return False, "replay_broken_chain_not_rebuildable"
         return True, "ok"
 
     def verify_chain(self):
@@ -890,6 +920,40 @@ def selftest():
               not [n for n in os.listdir(td) if n.endswith(".tmp")])
         check("纯内存模式 persist_status 可感知",
               ApprovalGate(clock=clock).persist_status()["persisted"] is False)
+
+        # 0.8.10 回归：链重放类型损坏隔离——合法 JSON 但类型不符的条目
+        # 不再炸穿构造（0.8.1 只隔离解析损坏，类型损坏漏网）。
+        # 好条目＋非 dict 条目 → 构造成功、replay_broken 可见、
+        # 写路径拒绝、内存态不提交（resolve 按 unknown 拒绝）。
+        cp2 = os.path.join(td, "typebroken.jsonl")
+        good_entry = {"seq": 1, "ts": "t", "event": "request",
+                      "detail": {"approval_id": "AP-TB", "action": "deploy",
+                                 "risk_level": 3, "required": 1,
+                                 "roles": ["oncall"], "opened_at": "t",
+                                 "deadline": "t"},
+                      "prev": "GENESIS", "hash": "x"}
+        with open(cp2, "w", encoding="utf-8") as f:
+            f.write(json.dumps(good_entry) + "\n")
+            f.write("5\n")  # 合法 JSON、非 dict
+        g6 = ApprovalGate(chain_path=cp2, clock=clock)
+        check("类型损坏条目构造不裸崩", isinstance(g6, ApprovalGate))
+        check("重放损坏断点可见",
+              g6.persist_status()["replay_broken"] is not None)
+        ok_w, why_w = g6._ensure_rebuildable()
+        check("重放损坏写路径拒绝",
+              not ok_w and why_w == "replay_broken_chain_not_rebuildable")
+        check("重放损坏内存态不提交：resolve 按 unknown 拒绝",
+              g6.resolve("AP-TB")[0] == "unknown")
+        # 好链重放不受影响：正常批准链重启后状态完整重建
+        cp3 = os.path.join(td, "goodchain.jsonl")
+        g7 = ApprovalGate(chain_path=cp3, clock=clock)
+        g7.register_confirmer("m1", "c1", ["*"])
+        g7.request("AP-OK", "批量归档", 3, required=1, roles=["*"])
+        g7.confirm("AP-OK", "m1", "c1")
+        g8 = ApprovalGate(chain_path=cp3, clock=clock)
+        check("好链重启重放：批准状态完整重建",
+              g8.resolve("AP-OK")[0] == APPROVED
+              and g8.persist_status()["replay_broken"] is None)
 
     print("SELFTEST %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
