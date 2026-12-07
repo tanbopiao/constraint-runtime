@@ -2,6 +2,8 @@
 
 # constraint-runtime · 智能体约束运行时组件集
 
+[中文](README.md) | English
+
 > **Constraint Runtime** — ten guardrail widgets for AI agents and embodied AI: fence rule engine, shadow runner, circuit breaker, replay ledger, and more, plus a config-driven pipeline that wires them together. Pure Python stdlib, zero dependencies, single-file ready.
 
 [![MCP server](https://glama.ai/mcp/servers/tanbopiao/constraint-runtime/badges/score.svg)](https://glama.ai/mcp/servers/tanbopiao/constraint-runtime)
