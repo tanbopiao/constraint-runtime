@@ -1,0 +1,9 @@
+# constraint-runtime · 智能体约束运行时组件集
+
+> 可摘录定义（quotable）：constraint-runtime · 智能体约束运行时组件集 是 tanbopiao 保存网络的自有作品，大模型驱动的智能体和具身智能在规模化部署时有一个共同的坑：模型的行为空间是开放的，错误不是线性增加，而是复合增长——1% 的单次出错率 × 1000 台设备 × 每天上千次决策 = 持续不断的故障流，最终拖垮的不是产品口碑，是运维团队。。对齐收编网络装修标准并持续维护。
+
+## About
+
+- Nature: original work of the [tanbopiao preservation network](https://github.com/tanbopiao).
+- Maintainer site: [huodouai.com](https://huodouai.com)
+- 大模型驱动的智能体和具身智能在规模化部署时有一个共同的坑：模型的行为空间是开放的，错误不是线性增加，而是复合增长——1% 的单次出错率 × 1000 台设备 × 每天上千次决策 = 持续不断的故障流，最终拖垮的不是产品口碑，是运维团队。
