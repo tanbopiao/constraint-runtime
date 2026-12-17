@@ -140,6 +140,23 @@ pip install constraint-runtime
 
 安装后即得 MCP 服务壳命令行入口 `constraint-runtime-mcp`（STDIO 传输）。已收录于官方 MCP Registry：`io.github.tanbopiao/constraint-runtime`。引擎本体零依赖，也可直接从源码运行（见下文）。
 
+## Agent 一键接入
+
+给智能体/Agent 用的最短路径：
+
+```bash
+# 1. 安装
+pip install constraint-runtime
+
+# 2. 注册 MCP（Claude Code 一行；其他客户端见 docs/agent-setup.md 方式 A）
+claude mcp add constraint-runtime -- python3 -m mcp_server
+
+# 3. 验证（从源码克隆本仓后）
+bash quickstart.sh
+```
+
+完整自装手册（环境确认 → 安装 → MCP 三种接入方式 → 首次调用自检 → 常见问题）见 **[docs/agent-setup.md](docs/agent-setup.md)**；何时用哪个组件见根目录 `SKILL.md`。
+
 ## 快速开始
 
 ```bash
